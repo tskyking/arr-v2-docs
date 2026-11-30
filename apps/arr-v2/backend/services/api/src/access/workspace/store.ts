@@ -1,4 +1,5 @@
 import type { Pool, PoolClient } from "pg";
+import { consumeRateLimit } from "../store.js";
 /** Additive namespace. No financial or legacy demo records are modified.
  * A short database row lock serializes workspace mutations across app instances.
  * HTTP email calls never occur inside this transaction. JSON documents are versioned
@@ -42,6 +43,9 @@ export class WorkspaceStore {
 }
 export class WorkspaceTx {
   constructor(private db: PoolClient) {}
+  async limit(key: string, maximum: number, seconds: number) {
+    await consumeRateLimit(this.db, key, maximum, seconds);
+  }
   async get<T = any>(kind: string, id: string): Promise<T | undefined> {
     const r = await this.db.query(
       "SELECT data FROM tschutes_v2_documents WHERE kind=$1 AND id=$2",

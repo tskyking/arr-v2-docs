@@ -1,5 +1,7 @@
+import { AccessError } from '../domain.js';
+import { limitStaffLogin } from '../store.js';
 import {protectProductionLogin,ProductionLoginRejected} from './production-login-protection.js';
-import {canonicalProductionLoginIdentifier,production} from './production.js';
+import {canonicalProductionLoginIdentifier,productionLoginIdentifiers,production,PRODUCTION_LOGIN_IDENTIFIER_MAX} from './production.js';
 import { isArchived, queueLifecycle } from "./retention.js";
 import { tickets } from "./tickets.js";
 import legacySnapshot from "./legacy-v01.json";
@@ -130,6 +132,52 @@ export class WorkspaceService {
       `An authorized administrator approved your account setup/reset. This link expires in one hour. Do not forward it.\n${base}#activate=${token}\nIf you did not expect this, contact the demo owner.`,
     );
   }
+  private staffCredentialRejected() {
+    return new ProductionLoginRejected(new AccessError(401, 'Username or password is incorrect.'));
+  }
+  private async staffLogin(tx: WorkspaceTx, input: Input) {
+    const users = await tx.list<User>("user");
+    const found = users.find(
+      (v) =>
+        v.username.toLowerCase() === String(input.username).toLowerCase() ||
+        v.email === String(input.username).toLowerCase(),
+    );
+    if (!found || !verifyPassword(input.password, found.password)) return this.staffCredentialRejected();
+    if (found.suspendedAt) return new ProductionLoginRejected(new AccessError(403, suspendedMessage(found)));
+    if (!found.active) return this.staffCredentialRejected();
+    const notice =
+      found.resumeNotice && found.resumedAt
+        ? `Okay, suspension has been retracted on ${accountDate(found.resumedAt)}`
+        : null;
+    if (found.resumeNotice) {
+      delete found.resumeNotice;
+      await tx.put("user", found.id, found);
+    }
+    found.lastLoginAt = now();
+    found.lastActivityAt = found.lastLoginAt;
+    await tx.put("user", found.id, found);
+    const session = secret();
+    await tx.put("session", sha256(session), {
+      user: found.id,
+      generation: found.generation,
+      expires: until(4 * 3600000),
+    });
+    return { token: session, user: publicUser(found), notice };
+  }
+  private async staffFallback(tx: WorkspaceTx, input: Input, operatorToken: string, ipHash: string) {
+    try {
+      await limitStaffLogin(tx, ipHash);
+    } catch (error) {
+      // Commit the charged Staff buckets on throttling, as with direct Staff login.
+      if (error instanceof AccessError && error.status === 429) return new ProductionLoginRejected(error);
+      throw error;
+    }
+    const login = await this.staffLogin(tx, input);
+    // Record a single Associate rejection and retain its generic message (including for suspended Staff).
+    if (login instanceof ProductionLoginRejected) return undefined;
+    if (operatorToken) await tx.remove('production-session', sha256(operatorToken));
+    return { ...login, realm: 'staff' as const };
+  }
   async execute(
     route: string,
     input: Input,
@@ -145,8 +193,27 @@ export class WorkspaceService {
         this.lastCleanup = Date.now();
       }
       const u = await this.user(tx, token);
-      if (route === 'production-login') return protectProductionLogin(tx, canonicalProductionLoginIdentifier(input.username), productionLoginIpHash,
-        () => production(tx, u, route, input, operatorToken, photo));
+      if (route === 'production-login' || route === 'production-workspace-login') {
+        const fallback = route === 'production-workspace-login';
+        const username = input.username;
+        const staffOnly = fallback && typeof username === 'string' && username.length > PRODUCTION_LOGIN_IDENTIFIER_MAX;
+        // The HTTP body cap and Staff limiter bound Staff attempts. Email creation
+        // checks length before lowercasing, so stored aliases can exceed that length.
+        // Preserve Staff's untrimmed match when skipping the Associate validator.
+        if (staffOnly) text(username, Infinity);
+        if (!fallback) text(canonicalProductionLoginIdentifier(username), PRODUCTION_LOGIN_IDENTIFIER_MAX);
+        const login = staffOnly ? username.toLowerCase() : text(username, PRODUCTION_LOGIN_IDENTIFIER_MAX).toLowerCase();
+        const { identifier, legacyIdentifier } = await productionLoginIdentifiers(tx, login);
+        return protectProductionLogin(tx, identifier, productionLoginIpHash,
+          async () => {
+            if (staffOnly) throw this.staffCredentialRejected().error;
+            const login = await production(tx, u, 'production-login', input, operatorToken, photo);
+            return fallback ? { ...login, realm: 'associate' as const } : login;
+          },
+          undefined,
+          fallback ? () => this.staffFallback(tx, input, operatorToken, productionLoginIpHash) : undefined,
+          legacyIdentifier);
+      }
       if (route.startsWith("production-")) return production(tx, u, route, input, operatorToken, photo);
       if (route === "session-state") {
         const session = await tx.get("session", sha256(token));
@@ -175,41 +242,9 @@ export class WorkspaceService {
           ),
         };
       if (route === "login") {
-        const users = await tx.list<User>("user");
-        const found = users.find(
-          (v) =>
-            v.username.toLowerCase() === String(input.username).toLowerCase() ||
-            v.email === String(input.username).toLowerCase(),
-        );
-        check(
-          found && verifyPassword(input.password, found.password),
-          "Username or password is incorrect.",
-          401,
-        );
-        check(
-          !found.suspendedAt,
-          found.suspendedAt ? suspendedMessage(found) : "Account unavailable.",
-          403,
-        );
-        check(found.active, "Username or password is incorrect.", 401);
-        const notice =
-          found.resumeNotice && found.resumedAt
-            ? `Okay, suspension has been retracted on ${accountDate(found.resumedAt)}`
-            : null;
-        if (found.resumeNotice) {
-          delete found.resumeNotice;
-          await tx.put("user", found.id, found);
-        }
-        found.lastLoginAt = now();
-        found.lastActivityAt = found.lastLoginAt;
-        await tx.put("user", found.id, found);
-        const session = secret();
-        await tx.put("session", sha256(session), {
-          user: found.id,
-          generation: found.generation,
-          expires: until(4 * 3600000),
-        });
-        return { token: session, user: publicUser(found), notice };
+        const login = await this.staffLogin(tx, input);
+        if (login instanceof ProductionLoginRejected) throw login.error;
+        return login;
       }
       if (route === "logout") {
         await tx.remove("session", sha256(token));
