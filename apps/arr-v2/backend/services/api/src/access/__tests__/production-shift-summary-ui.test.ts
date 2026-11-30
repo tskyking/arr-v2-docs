@@ -9,7 +9,7 @@ describe('shift queue elapsed-time presentation', () => {
   it('cache-busts the staged Manager queue assets', async () => {
     const html = await readFile(htmlPath, 'utf8');
     expect(html).toContain('production.css?v=20261111-test-c-bulk-v1');
-    expect(html).toContain('production.js?v=20261111-test-c-bulk-v1');
+    expect(html).toContain('production.js?v=staff-login-fallback-v1');
   });
 
   it('shows a live bold shift total beside the crew', async () => {

@@ -11,7 +11,22 @@ type AssociateProfile={firstName:string;lastName:string;email:string};
 type Operator={id:string;username:string;role:'operator';active:boolean;password:{salt:string;hash:string};profile?:AssociateProfile};
 const associateFirstNames=['Amy','Ben','Cal','Dan','Ed','Fay','Hal','Ivy','Joy','Kim','Leo','Max','Nev','Obe','Pat','Que','Ray','Sky','Ty','Uma','Val','Van','Vic','Viv','Von','Wes','Xia','Yan','Zac','Zoe'];
 const demoProfile=(username:string):AssociateProfile|undefined=>{const match=/^person-([1-9]|[12]\d|30)$/.exec(username),n=match?Number(match[1]):0,firstName=associateFirstNames[n-1];return firstName?{firstName,lastName:`-${n}`,email:`${firstName}-${n}@demo.com`}:undefined;};
-export const canonicalProductionLoginIdentifier=(value:unknown)=>{const login=text(value,80).toLowerCase();for(let n=1;n<=30;n++)if(demoProfile(`person-${n}`)?.email.toLowerCase()===login)return `person-${n}`;return login;};
+export const PRODUCTION_LOGIN_IDENTIFIER_MAX=80;
+const canonicalDemoLoginIdentifier=(login:string)=>{for(let n=1;n<=30;n++)if(demoProfile(`person-${n}`)?.email.toLowerCase()===login)return `person-${n}`;return login;};
+export const canonicalProductionLoginIdentifier=(value:unknown)=>canonicalDemoLoginIdentifier(text(value,PRODUCTION_LOGIN_IDENTIFIER_MAX).toLowerCase());
+async function findProductionLoginOperator(tx:WorkspaceTx,login:string) {
+ const found=await tx.get<Operator>('production-operator',login);
+ return found??(login.includes('@')?(await tx.list<Operator>('production-operator')).find(account=>account.profile?.email.toLowerCase()===login):undefined);
+}
+export async function productionLoginIdentifiers(tx:WorkspaceTx,login:string) {
+ // Read the profile for username sign-ins too, so they cannot bypass a legacy email window.
+ const found=await findProductionLoginOperator(tx,login);
+ const identifier=found?.username??canonicalDemoLoginIdentifier(login);
+ const email=found?.profile?.email.toLowerCase();
+ // The old direct route already keyed demo aliases by username and rejected folded values over its limit.
+ const legacyIdentifier=email&&email!==identifier&&email.length<=PRODUCTION_LOGIN_IDENTIFIER_MAX&&canonicalDemoLoginIdentifier(email)===email?email:undefined;
+ return {identifier,legacyIdentifier};
+}
 const formOK=(u:User,f:string)=>u.role==='owner'||u.forms.includes(f);
 const opSafe=(o:Operator)=>({id:o.id,username:o.username,role:o.role,profile:o.profile,demo:true});
 async function audit(tx:WorkspaceTx,by:string,action:string,note:string) {const key=id();await tx.put('production-event',key,{id:key,by,action,note,at:now()});}
@@ -83,8 +98,7 @@ export async function production(tx:WorkspaceTx,u:User|undefined,route:string,in
  const change=async()=>{const r=await get();check(input.revision===r.revision,'Entry changed. Refresh before saving.',409);return r;};
  const save=async(r:ProductionEntry,action:string,note:string,visibility:'worker'|'internal'='internal')=>{r.revision++;r.updatedAt=now();r.history.push({at:r.updatedAt,by:u?.username||o!.username,action,note,visibility});await tx.put('production-entry',r.id,r);await audit(tx,u?.username||o!.username,action,r.id);return {entry:await safe(r)};};
  if(route==='production-login') {
-  const login=text(input.username,80).toLowerCase();let found=await tx.get<Operator>('production-operator',login);
-  if(!found&&login.includes('@'))found=(await tx.list<Operator>('production-operator')).find(account=>account.profile?.email.toLowerCase()===login);
+  const login=text(input.username,PRODUCTION_LOGIN_IDENTIFIER_MAX).toLowerCase();const found=await findProductionLoginOperator(tx,login);
   check(found?.active&&verifyPassword(input.password,found.password),'Username or password is incorrect.',401);
   const token=secret();await tx.put('production-session',sha256(token),{user:found.id,expires:new Date(Date.now()+4*3600000).toISOString()});await audit(tx,found.username,'demo Mfg. Associate login','');return{token,user:opSafe(found)};
  }

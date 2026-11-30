@@ -19,7 +19,7 @@ import {
   validateFirstPage,
   type Role,
 } from "./domain.js";
-import { AccessStore, productionStore } from "./store.js";
+import { AccessStore, limitStaffLogin, productionStore } from "./store.js";
 import credentials from "./credentials.json";
 import { WorkspaceStore } from "./workspace/store.js";
 import { WorkspaceService } from "./workspace/service.js";
@@ -400,11 +400,13 @@ export function createAccessHandler(
       if (suffix.startsWith("v2/") && workspace && workspaceStore) {
         if (method !== "POST") throw new AccessError(405, "Use POST.");
         const route = suffix.slice(3);
-        if (route === 'production-login') {
+        if (route === 'production-login' || route === 'production-workspace-login') {
           // Resource-abuse ceiling, NOT the credential-guessing allowance. A shared
           // facility NAT may send hundreds of valid logins at shift change.
           await store.limit('v2:production-login:traffic:ip:' + sha256(ip), 1200, 900);
           await store.limit('v2:production-login:traffic:global', 20000, 3600);
+        } else if (route === 'login') {
+          await limitStaffLogin(store, sha256(ip));
         } else if (['catalog','production-catalog','logout','production-logout'].includes(route)) {
           // Shared-IP sign-in bootstrap must not recreate the removed login bottleneck.
           await store.limit('v2:bootstrap:' + route + ':' + sha256(ip), 1200, 900);
@@ -412,12 +414,12 @@ export function createAccessHandler(
         } else {
           await store.limit(
             "v2:" + route + ":" + sha256(ip),
-            ["login", "activate", "activation-info", "reset-request"].includes(route) ? 12 : route === "session-state" ? 1200 : 120,
+            ["activate", "activation-info", "reset-request"].includes(route) ? 12 : route === "session-state" ? 1200 : 120,
             900,
           );
           await store.limit(route === "session-state" ? "v2:session-state:global" : "v2:global", route === "session-state" ? 120000 : 3000, 3600);
           if (
-            ["login", "activate", "activation-info", "reset-request", "submit", "draft"].includes(
+            ["activate", "activation-info", "reset-request", "submit", "draft"].includes(
               route,
             )
           )
@@ -430,27 +432,26 @@ export function createAccessHandler(
         const input = await body(req);
         if (input.website)
           throw new AccessError(400, "Unable to process request.");
-        const session =
-          req.headers.cookie
-            ?.split(";")
-            .map((v) => v.trim())
-            .find((v) => v.startsWith("tschutes_workspace="))
-            ?.slice(19) ?? "";
+        const session = cookieValue(req, 'tschutes_workspace');
         const photo =
           ["submit", "production-submit", "ticket-attach"].includes(route) ? await cleanPhoto(input.photo) : undefined;
-        const operatorSession = req.headers.cookie?.split(";").map(v => v.trim()).find(v => v.startsWith("production_operator="))?.slice("production_operator=".length) ?? "";
+        const operatorSession = cookieValue(req, 'production_operator');
         const result = await workspace.execute(route, input, session, photo, operatorSession, sha256(ip));
-        if (route === "production-login" || route === "production-logout") {
-          const value = route === "production-login" ? result.token : "";
-          res.setHeader("Set-Cookie", `production_operator=${value}; HttpOnly; SameSite=Strict; Path=/api/access-demo; Max-Age=${value ? 14400 : 0}${local ? "" : "; Secure"}`);
+        const secure = local ? '' : '; Secure';
+        const operatorCookie = (value: string) => `production_operator=${value}; HttpOnly; SameSite=Strict; Path=/api/access-demo; Max-Age=${value ? 14400 : 0}${secure}`;
+        const staffCookie = (value: string) => `tschutes_workspace=${value}; HttpOnly; SameSite=Lax; Path=/api/access-demo; Max-Age=${value ? 14400 : 0}${secure}`;
+        if (route === 'production-workspace-login') {
+          const { realm, token } = result;
+          if (realm === 'staff') res.setHeader('Set-Cookie', [operatorCookie(''), staffCookie(token)]);
+          else if (realm === 'associate') res.setHeader('Set-Cookie', operatorCookie(token));
+          else throw new Error('Unexpected workspace login outcome');
+          delete result.realm;
           delete result.token;
-        }
-        if (route === "login" || route === "logout" || route === "password" || route === "activate") {
-          const value = route === "login" ? result.token : "";
-          res.setHeader(
-            "Set-Cookie",
-            `tschutes_workspace=${value}; HttpOnly; SameSite=Lax; Path=/api/access-demo; Max-Age=${value ? 14400 : 0}${local ? "" : "; Secure"}`,
-          );
+        } else if (route === 'production-login' || route === 'production-logout') {
+          res.setHeader('Set-Cookie', operatorCookie(route === 'production-login' ? result.token : ''));
+          delete result.token;
+        } else if (['login', 'logout', 'password', 'activate'].includes(route)) {
+          res.setHeader('Set-Cookie', staffCookie(route === 'login' ? result.token : ''));
           delete result.token;
         }
         if (!sendingMail) {

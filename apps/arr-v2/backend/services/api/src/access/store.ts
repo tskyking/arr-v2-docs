@@ -217,24 +217,20 @@ export class AccessStore {
   // substitute for edge resource limits or bot protection. Source IP is supplied
   // by the handler; only a trusted proxy may establish authoritative client IP.
   async limit(key: string, maximum: number, seconds: number) {
-    const { rows } = await this.pool.query(
-      `INSERT INTO tschutes_arr_limits VALUES ($1,1,now()+($2 * interval '1 second'))
-      ON CONFLICT (key) DO UPDATE SET
-      count=CASE WHEN tschutes_arr_limits.expires_at<now() THEN 1 ELSE tschutes_arr_limits.count+1 END,
-      expires_at=CASE WHEN tschutes_arr_limits.expires_at<now() THEN now()+($2 * interval '1 second') ELSE tschutes_arr_limits.expires_at END
-      RETURNING count`,
-      [key, seconds],
-    );
-    if (rows[0].count > maximum)
-      throw new AccessError(429, "Too many attempts. Please try again later.");
+    await consumeRateLimit(this.pool, key, maximum, seconds);
   }
   // Preserve legacy business records too; expired credentials/rate counters still expire.
   async cleanup() {
     await this.pool.query(
       "DELETE FROM tschutes_arr_sessions WHERE expires_at<now()",
     );
+    // Fallback holds multiple limiter rows until its workspace transaction commits.
+    // Never wait on those rows while holding other expired limiter rows.
     await this.pool.query(
-      "DELETE FROM tschutes_arr_limits WHERE expires_at<now()",
+      `WITH expired AS (
+        SELECT key FROM tschutes_arr_limits WHERE expires_at<now() FOR UPDATE SKIP LOCKED
+      )
+      DELETE FROM tschutes_arr_limits AS limits USING expired WHERE limits.key=expired.key`,
     );
   }
 }
@@ -261,4 +257,24 @@ export function productionStore(): AccessStore | undefined {
           : { rejectUnauthorized: Boolean(ca), ...(ca ? { ca } : {}) },
     }),
   );
+}
+
+// Use the transaction's connection when the budget is part of a workspace operation.
+export async function consumeRateLimit(db: Pick<PoolClient, 'query'>, key: string, maximum: number, seconds: number) {
+  const { rows } = await db.query(
+    `INSERT INTO tschutes_arr_limits VALUES ($1,1,now()+($2 * interval '1 second'))
+    ON CONFLICT (key) DO UPDATE SET
+    count=CASE WHEN tschutes_arr_limits.expires_at<now() THEN 1 ELSE tschutes_arr_limits.count+1 END,
+    expires_at=CASE WHEN tschutes_arr_limits.expires_at<now() THEN now()+($2 * interval '1 second') ELSE tschutes_arr_limits.expires_at END
+    RETURNING count`,
+    [key, seconds],
+  );
+  if (rows[0].count > maximum)
+    throw new AccessError(429, "Too many attempts. Please try again later.");
+}
+
+export async function limitStaffLogin(limiter: Pick<AccessStore, 'limit'>, ipHash: string) {
+  await limiter.limit('v2:login:' + ipHash, 12, 900);
+  await limiter.limit('v2:global', 3000, 3600);
+  await limiter.limit('v2:bounded:login', 200, 3600);
 }
