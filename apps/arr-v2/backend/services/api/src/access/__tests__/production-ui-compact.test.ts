@@ -2,6 +2,7 @@ import {existsSync} from 'node:fs';
 import {readFile} from 'node:fs/promises';
 import {chromium} from '@playwright/test';
 import {describe, expect, it} from 'vitest';
+import {initialDefinition} from '../workspace/production-forms.js';
 
 const sourcePath = new URL('../public/production.js', import.meta.url);
 const stylePath = new URL('../public/production.css', import.meta.url);
@@ -25,6 +26,71 @@ describe('compact shift feedback and station scan affordance', () => {
     expect(source).toContain('<summary><span class="feedback-title">Feedback</span>');
     expect(source).not.toContain('<summary>Any other issues or comments to note?</summary>');
     expect(source).not.toContain('<summary>Quantities &amp; lot details (optional)</summary>');
+  });
+
+  browserIt('keeps Answer questions behind Mood and Pulse and lets a user enter Work note first', async () => {
+    const [source, css] = await Promise.all([productionSource(), readFile(stylePath, 'utf8')]);
+    const browser = await chromium.launch({headless: true, executablePath: browserExecutable});
+    try {
+      const page = await browser.newPage();
+      await page.setContent(`<style>${css}</style><form id="test-feedback"></form>`);
+      const definition = initialDefinition('arr');
+      definition.fields.push({...definition.fields.find(f => f.key === 'experience')!, key: 'extraPulse', label: 'Custom pulse'});
+      await page.addScriptTag({content: source.replace('run(loadSession);', '') + `\n(() => {
+        S.user = {id:'test-associate'};
+        S.catalog = {operators:[]};
+        const form = $('#test-feedback');
+        form.innerHTML = dynamicQuestions(${JSON.stringify(definition)}, 'eod', ['sopClarity'], true);
+        bindRanges(form);
+        form.addEventListener('submit', event => {
+          event.preventDefault();
+          try {form.dataset.answers = JSON.stringify(dynamicAnswers(form, 'eod', true));}
+          catch (error) {form.dataset.answers = JSON.stringify({error: error.message});}
+        });
+      })();`});
+      const feedback = page.locator('details.feedback-section');
+      await feedback.locator(':scope > summary').click();
+      const note = feedback.getByLabel('Work note', {exact: true});
+      const answerButtons = feedback.getByRole('button', {name: 'Answer', exact: true});
+      expect(await note.isVisible()).toBe(true);
+      expect(await feedback.locator('textarea:visible, input:visible, select:visible').first().getAttribute('name')).toBe('custom-note');
+      expect(await answerButtons.count()).toBe(0);
+      const mood = feedback.getByText('Mood and Pulse', {exact: true});
+      expect(await mood.isVisible()).toBe(true);
+      const parent = await feedback.locator(':scope > summary').boundingBox();
+      const child = await mood.boundingBox();
+      expect(child!.x).toBeGreaterThan(parent!.x);
+      const submit = () => page.locator('#test-feedback').evaluate(el => {
+        const form = el as HTMLFormElement;
+        form.requestSubmit();
+        return JSON.parse(form.dataset.answers!);
+      });
+      await note.fill('Synthetic shift note');
+      expect(await submit()).toMatchObject({note: 'Synthetic shift note'});
+      expect(await submit()).not.toHaveProperty('extraPulse');
+      await feedback.locator('[data-dynamic=extraPulse]').evaluate(el => el.setAttribute('data-required', 'true'));
+      expect(await submit()).toEqual({error: 'Please answer Custom pulse.'});
+      await mood.press('Enter');
+      await expect.poll(() => answerButtons.count()).toBe(7);
+      await answerButtons.last().click();
+      await mood.click();
+      await expect.poll(() => answerButtons.count()).toBe(0);
+      expect(await note.inputValue()).toBe('Synthetic shift note');
+      expect(await submit()).toMatchObject({note: 'Synthetic shift note', extraPulse: 5});
+
+      await page.locator('#test-feedback').evaluate(form => { form.outerHTML = '<div id="shift-create"></div>'; });
+      await page.addScriptTag({content: `S.catalog.forms = [{id:'arr', definition:${JSON.stringify(definition)}}]; void startShiftForm();`});
+      const start = page.locator('#shift-start-form');
+      expect(await start.getByRole('button', {name: 'Answer', exact: true}).count()).toBe(0);
+      await start.locator('.feedback-section > summary').click();
+      const startMood = start.getByText('Mood and Pulse', {exact: true});
+      expect(await start.getByLabel('Work note', {exact: true}).isVisible()).toBe(true);
+      expect(await start.locator('[name=mood]').isVisible()).toBe(false);
+      await startMood.click();
+      await start.locator('label').filter({hasText: 'How is your workday looking?'}).getByRole('button', {name: 'Answer', exact: true}).click();
+      await startMood.click();
+      expect(await start.evaluate(form => new FormData(form as HTMLFormElement).get('mood'))).toBe('5');
+    } finally { await browser.close(); }
   });
 
   it('places a compact QR scanner symbol between the prompt and access button', async () => {
