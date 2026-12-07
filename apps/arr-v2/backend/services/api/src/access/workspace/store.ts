@@ -49,6 +49,14 @@ export class WorkspaceTx {
     );
     return r.rows[0]?.data;
   }
+  async getMany<T>(kind: string, ids: readonly string[]): Promise<Map<string, T>> {
+    if (!ids.length) return new Map();
+    const r = await this.db.query<{ id: string; data: T }>(
+      "SELECT id,data FROM tschutes_v2_documents WHERE kind=$1 AND id=ANY($2::text[])",
+      [kind, ids],
+    );
+    return new Map(r.rows.map(({ id, data }) => [id, data]));
+  }
   async list<T = any>(kind: string): Promise<T[]> {
     const r = await this.db.query(
       "SELECT data FROM tschutes_v2_documents WHERE kind=$1 ORDER BY created_at DESC",
@@ -73,6 +81,24 @@ export class WorkspaceTx {
     );
     return r.rows.map((row) => row.data);
   }
+  async productionShiftStartConflicts(workDate: string, operators: readonly string[]) {
+    if (!operators.length) return new Map<string, boolean>();
+    // Include open segments even on dates outside this shift and under any status.
+    const result = await this.db.query<{ operator: string; same_day: boolean }>(
+      `SELECT data->>'operator' AS operator,
+              bool_or(data->>'workDate'=$1) IS TRUE AS same_day
+       FROM tschutes_v2_documents
+       WHERE kind='production-shift' AND data->>'operator'=ANY($2::text[])
+         AND (data->>'workDate'=$1 OR EXISTS (
+           SELECT 1 FROM jsonb_array_elements(data->'segments') AS segment
+           WHERE COALESCE(segment->'end', 'null'::jsonb) IN ('null', '""', 'false', '0')
+         ))
+       GROUP BY data->>'operator'`,
+      [workDate, operators],
+    );
+    // true = existing shift on the requested date (takes precedence); false = open on another date.
+    return new Map(result.rows.map(row => [row.operator, row.same_day]));
+  }
   async entries(kind: string): Promise<{ key: string; data: any }[]> {
     const result = await this.db.query(
       "SELECT id AS key,data FROM tschutes_v2_documents WHERE kind=$1",
@@ -84,6 +110,16 @@ export class WorkspaceTx {
     await this.db.query(
       "INSERT INTO tschutes_v2_documents(kind,id,data) VALUES($1,$2,$3) ON CONFLICT(kind,id) DO UPDATE SET data=EXCLUDED.data",
       [kind, id, JSON.stringify(data)],
+    );
+  }
+  async putMany(kind: string, documents: readonly { id: string; data: unknown }[]) {
+    if (!documents.length) return;
+    const byId = new Map(documents.map(({ id, data }) => [id, JSON.stringify(data)]));
+    await this.db.query(
+      `INSERT INTO tschutes_v2_documents(kind,id,data)
+       SELECT $1, id, data FROM unnest($2::text[], $3::jsonb[]) AS batch(id,data)
+       ON CONFLICT(kind,id) DO UPDATE SET data=EXCLUDED.data`,
+      [kind, [...byId.keys()], [...byId.values()]],
     );
   }
   async removeForUser(kind: string, user: string) {
@@ -98,10 +134,17 @@ export class WorkspaceTx {
       [kind, id],
     );
   }
+  async removeMany(kind: string, ids: readonly string[]) {
+    if (!ids.length) return;
+    await this.db.query(
+      "DELETE FROM tschutes_v2_documents WHERE kind=$1 AND id=ANY($2::text[])",
+      [kind, ids],
+    );
+  }
   async cleanup() {
     // Business records are retained until explicit Owner purge. Only capabilities expire here.
     await this.db.query(
-      "DELETE FROM tschutes_v2_documents WHERE kind IN ('session','activation','production-login-failure','models-sso-code') AND (data->>'expires')::timestamptz < now()",
+      "DELETE FROM tschutes_v2_documents WHERE kind IN ('session','activation','production-login-failure','models-sso-code','production-shift-test-c-bulk-cancellation') AND (data->>'expires')::timestamptz < now()",
     );
   }
 }
