@@ -29,6 +29,7 @@ import http from 'node:http';
 // REVIEW NOTE: logical routing separation below is not an infrastructure boundary.
 // County sandbox evaluation should use the access-only local runner, not financial routes.
 import { handleAccessRequest } from './access/handler.js';
+import { startHostedProductionDemoScheduler } from './access/production-demo-scheduler.js';
 import { createReadStream } from 'node:fs';
 import { writeFile, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -658,6 +659,8 @@ await initStorage();
 server.listen(PORT, '0.0.0.0', () => {
   const prefixLabel = API_PREFIX ? ` with API_PREFIX=${API_PREFIX}` : '';
   console.log(`ARR V2 API running on http://0.0.0.0:${PORT}${prefixLabel}`);
+  const scheduler = startHostedProductionDemoScheduler();
+  if (scheduler) server.once('close', () => { void scheduler.stop().catch(() => console.warn('[production-demo] stop_failed')); });
 });
 
 export default server;

@@ -25,10 +25,18 @@ export class WorkspaceStore {
   }
   async transaction<T>(fn: (tx: WorkspaceTx) => Promise<T>) {
     await this.init();
+    return this.inTransaction(fn, false);
+  }
+  /** Preview an already provisioned workspace without DDL or a write lock. */
+  async readOnlyTransaction<T>(fn: (tx: WorkspaceTx) => Promise<T>) {
+    return this.inTransaction(fn, true);
+  }
+  private async inTransaction<T>(fn: (tx: WorkspaceTx) => Promise<T>, readOnly: boolean) {
     const c = await this.pool.connect();
     try {
-      await c.query("BEGIN");
-      await c.query("SELECT id FROM tschutes_v2_lock WHERE id=1 FOR UPDATE");
+      await c.query(readOnly ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN");
+      const lock = await c.query(readOnly ? "SELECT id FROM tschutes_v2_lock WHERE id=1" : "SELECT id FROM tschutes_v2_lock WHERE id=1 FOR UPDATE");
+      if (lock.rows.length !== 1) throw new Error('Workspace unavailable');
       const result = await fn(new WorkspaceTx(c));
       await c.query("COMMIT");
       return result;
@@ -98,6 +106,17 @@ export class WorkspaceTx {
     );
     // true = existing shift on the requested date (takes precedence); false = open on another date.
     return new Map(result.rows.map(row => [row.operator, row.same_day]));
+  }
+  async productionShiftStartupCandidates<T>(ids: readonly string[], operators: readonly string[]) {
+    // Include mismatched body IDs and competing open records, not just rows addressed by the pins.
+    const { rows } = await this.db.query<{ key: string; data: T }>(
+      `SELECT id AS key,data FROM tschutes_v2_documents
+       WHERE kind='production-shift' AND (id=ANY($1::text[]) OR data->>'id'=ANY($1::text[])
+         OR (data->>'operator'=ANY($2::text[]) AND EXISTS (
+           SELECT 1 FROM jsonb_array_elements(data->'segments') AS segment
+           WHERE COALESCE(segment->'end', 'null'::jsonb) IN ('null', '""', 'false', '0')
+         )))`, [ids, operators]);
+    return rows;
   }
   async entries(kind: string): Promise<{ key: string; data: any }[]> {
     const result = await this.db.query(

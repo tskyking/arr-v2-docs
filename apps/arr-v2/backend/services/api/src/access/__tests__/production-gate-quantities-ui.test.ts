@@ -1,7 +1,11 @@
 import {existsSync} from 'node:fs';
+import {runInNewContext} from 'node:vm';
 import {readFile} from 'node:fs/promises';
 import {chromium} from '@playwright/test';
 import {describe, expect, it} from 'vitest';
+import {shiftRoutes, type ProductionShift} from '../workspace/production-shifts.js';
+import type {User} from '../workspace/model.js';
+import type {WorkspaceTx} from '../workspace/store.js';
 
 const sourcePath = new URL('../public/production.js', import.meta.url);
 const stylePath = new URL('../public/production.css', import.meta.url);
@@ -47,6 +51,80 @@ describe('gate quantity controls', () => {
     expect(source).not.toContain("await action('segment-counts'");
     expect(styles).toContain('.gate-quantity-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr));');
   });
+
+  it('labels zero simulated Gate Passes without relabeling a manually entered zero', async () => {
+    const source = await readFile(sourcePath, 'utf8');
+    const render = runInNewContext(source.slice(source.indexOf('function reportedQuantities('),
+      source.indexOf('function bindGateQuantitySync(')) + '; reportedQuantities', { esc: String });
+    const manual = { id: 'manual', reportedMoves: 0 };
+    expect(render({ ...manual, countSource: 'simulated' })).toContain('Simulated Gate Passes');
+    expect(render(manual)).not.toContain('Simulated Gate Passes');
+  });
+
+  browserIt('saves only changed gate fields from Timeline and Feedback without relabeling simulated Passes', async () => {
+    const [html, source, stationQr] = await Promise.all(['production.html', 'production.js', 'station-qr.js'].map(name => readFile(new URL(`../public/${name}`, import.meta.url), 'utf8')));
+    const body = html.match(/<body>([\s\S]*)<\/body>/)?.[1] ?? '';
+    const user = {id:'manager', username:'manager', role:'manager', forms:['arr'], active:true} as User;
+    const operator = {id:'person-1', username:'person-1', active:true};
+    const now = new Date().toISOString();
+    let shift: ProductionShift = {id:'gate-shift', operator:operator.id, username:operator.username, workDate:'2026-10-01', shift:'day', team:'Team A', status:'in_progress', revision:1,
+      segments:[{id:'gate-segment', kind:'production', stage:'Packaging', product:'Sleeves', station:'P1', start:now, end:null, reportedMoves:50, countSource:'simulated', extras:{countType:'estimated', unit:'units', rejected:1}}],
+      data:{}, formSnapshot:{definition:{fields:[]}}, createdAt:now, updatedAt:now, shares:{}, readiness:null, history:[]};
+    const tx = {
+      get: async (kind:string) => kind === 'production-settings' ? {crewAssignments:{[operator.id]:{managerIds:[user.id]}}} : structuredClone(shift),
+      put: async (_kind:string, _id:string, next:ProductionShift) => { shift = structuredClone(next); },
+    } as unknown as WorkspaceTx;
+    const requests: object[] = [];
+    const browser = await chromium.launch({headless:true, executablePath:browserExecutable});
+    try {
+      const page = await browser.newPage({reducedMotion:'reduce'});
+      await page.route('https://arr.test/', route => route.fulfill({contentType:'text/html', body}));
+      await page.route('https://arr.test/v2/production-*', async route => {
+        const name = route.request().url().split('/').at(-1)!;
+        const input = JSON.parse(route.request().postData() || '{}');
+        const projected = {...shift, canCorrect:true, canManage:true};
+        if (name === 'production-catalog') return route.fulfill({json:{user, operators:[operator], products:[], forms:[], config:{teams:['Team A']}, capabilities:{operationalManager:true}}});
+        if (name === 'production-shift-presence' || name === 'production-shift-list') return route.fulfill({json:{shifts:[projected], canManage:true}});
+        if (name === 'production-shift-detail') return route.fulfill({json:{shift:projected}});
+        if (name === 'production-shift-action') {
+          requests.push(input);
+          return route.fulfill({json:await shiftRoutes(tx, user, undefined, name, input)});
+        }
+        return route.fulfill({json:{}});
+      });
+      await page.goto('https://arr.test/');
+      await page.addScriptTag({content:stationQr});
+      await page.addScriptTag({content:source});
+      await page.locator('[data-shift="gate-shift"]').click();
+      const detail = page.locator('[data-segment-quantities="gate-segment"]');
+      await detail.locator('summary').click();
+      const feedback = page.locator('.feedback-section').filter({has:page.locator('#save-feedback-gate-quantities')});
+      await feedback.locator('summary').click();
+      const save = async (button:string, status:string, expected:object) => {
+        page.once('dialog', dialog => dialog.accept('Gate count correction'));
+        const responsePromise = page.waitForResponse(response => response.url() === 'https://arr.test/v2/production-shift-action');
+        await page.locator(button).click();
+        expect((await responsePromise).ok()).toBe(true);
+        await expect.poll(() => page.locator(status).textContent()).toBe('Gate quantities saved.');
+        expect(requests.at(-1)).toEqual({id:shift.id, action:'segment-counts', segmentId:'gate-segment', reason:'Gate count correction', ...expected});
+      };
+      await detail.locator('[data-gate-holds]').fill('2');
+      await save('[data-save-gate-quantities]', '[data-gate-status]', {revision:1, gateHolds:2});
+      expect(await detail.locator('[data-simulated-gates]').isVisible()).toBe(true);
+      expect(await feedback.locator('[name=rejected]').inputValue()).toBe('2');
+      await feedback.locator('[name=reportedMoves]').fill('0');
+      await save('#save-feedback-gate-quantities', '#feedback-gate-status', {revision:2, gatePasses:0});
+      expect(await detail.locator('[data-simulated-gates]').count()).toBe(0);
+      expect(await detail.locator('[data-gate-passes]').inputValue()).toBe('0');
+      expect(shift.segments[0]).toMatchObject({reportedMoves:0, extras:{rejected:2}});
+      await feedback.locator('[name=reportedMoves]').fill('');
+      await save('#save-feedback-gate-quantities', '#feedback-gate-status', {revision:3, gatePasses:''});
+      expect(shift.segments[0]).toMatchObject({reportedMoves:null, extras:{rejected:2, countType:'not_counted'}});
+      expect(requests).toHaveLength(3);
+    } finally {
+      await browser.close();
+    }
+  }, 15000);
 
   browserIt('renders an accessible inline caret that toggles Gate controls without overflow or losing open state', async () => {
     const styles = await readFile(stylePath, 'utf8');

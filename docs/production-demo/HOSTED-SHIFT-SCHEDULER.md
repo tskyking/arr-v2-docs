@@ -1,0 +1,54 @@
+# Hosted ARR synthetic shift scheduler
+
+The Access service scheduler is **off by default**. It starts only in the ARR API process, not from an HTTP route or the Access development runner. It uses the existing workspace transaction and per-work-date/shift production ledger. This is synthetic activity, not a source of measured counts or human readiness sign-offs.
+
+## Protected runtime configuration
+
+Set these on the server only; never put the approval, record pins, credentials or CA into public assets, a repository, or a shell command that records history.
+
+| Variable | Contract |
+| --- | --- |
+| `ARR_PRODUCTION_DEMO_MODE` | Unset or `off`: no scheduler or scheduler database connections. `preview`: evaluate due actions but don't save them. `apply`: evaluate and commit due actions. No other values are accepted. |
+| `ARR_PRODUCTION_DEMO_DATASET` | Must be exactly `approved_fictional_arr` in preview and apply. This is an operator attestation, not a classifier. Independently verify that the bound workspace is synthetic-only before setting it. |
+| `DATABASE_URL` | The existing Access PostgreSQL binding; requires explicit credentials, a remote DNS host, and the exact approved host, port and database. No sockets, IP literals, localhost, local Access mode (`TSCHUTES_LOCAL=true`), `DATABASE_SSL=false`, or fallback. Omit URL query parameters other than `sslmode` (`require`, `verify-ca`, `verify-full`); the scheduler always verifies the TLS peer and hostname regardless of that parameter. |
+| `TSCHUTES_DATABASE_CA` | PEM CA if the hosted database does not use a system-trusted CA. Never work around verification by weakening TLS. |
+| `ARR_PRODUCTION_DEMO_APPROVAL` | JSON (up to 32 KiB), no extra keys. Its schema is below. Missing/invalid inputs disable only the scheduler, not the API. |
+
+Approval JSON structure (notation only; **no production values are supplied**):
+
+```text
+{
+  database: { host: string, port: integer, name: string },
+  activatedAt: UTC timestamp in YYYY-MM-DDTHH:mm:ss.sssZ form,
+  managerId: stable workspace user ID of tim-mgr,
+  day?: { roster: [{ operatorId, productId, reassignmentProductIds? }],
+          products: [{ productId, productRevision, initialStage, rates }] },
+  swing?: { roster: [{ operatorId, productId, reassignmentProductIds? }],
+            products: [{ productId, productRevision, initialStage, rates }] },
+  catchUp?: { workDate: "2026-12-16", shift: "day",
+              deadline: UTC timestamp in YYYY-MM-DDTHH:mm:ss.sssZ form,
+              close: [{ id, revision, segmentId, operatorId, workDate, shift }] }
+}
+```
+
+At least one explicitly approved shift template is required. An omitted template is never scheduled. A template requires a unique, nonempty roster of approved `person-1` through `person-30` operators, one explicit opening product per operator, and one catalog entry per referenced product with the approved positive integer revision and an initial stage. Optional `reassignmentProductIds` lists additional approved catalog products for that operator after a human assignment change. It does not change the opening assignment. `rates` must explicitly map every server stage to a finite nonnegative approved units/hour number: `Receiving and Sorting`, `Cleaning / Decontamination`, `Inspection`, `Functional Testing`, `Repair / Reassembly`, `Final Quality Review`, and `Packaging`. Zero is an explicit rate, not a default. Pin `managerId` using an authorized read; the username alone is not approval. Keep Day/Swing assignments compatible with ARR's overlap and conflict checks. The adapter still validates current team assignments, accounts, manager scope, catalog revisions, manual revisions, and preview locks at execution time.
+
+## Preview, apply, and stop
+
+1. Confirm the hosting database binding and fictional-only data using trusted administrative access. Verify the expected database coordinates, roster, catalog revisions, rates, and activation instant separately. The scheduler requires an already initialized `public` Access workspace; it does not create or seed one. It verifies the real PostgreSQL connection and lock row before calling the adapter. A successful schema/connection check alone does not establish the data is synthetic.
+2. Rehearse against an isolated synthetic database. Run `preview` first; look for `database_verified` and inspect the aggregate results during a due window. Preview reads one repeatable, database-enforced read-only snapshot, without schema initialization or a write lock. Apply rechecks all conditions under the workspace write lock. Before activation or outside a due window, `database_verified` only validates startup; it does not preview a future opening or prove approval eligibility. Preview cannot build its own lifecycle without a committed ledger; rehearse the full lifecycle in isolation.
+3. Enable `apply` only after distinct approval and a successful preview. Set one forward activation timestamp. A normal shift whose start is before activation will not be opened. For a first real scheduled opening, complete the mode change before the due window expires; if it is missed, wait for the next eligible shift. Keep identical effective configuration on every replica and do not change a template or its activation instant during any live shift or its 15-minute close grace period. The ledger deliberately rejects mismatches rather than silently adopting them.
+4. To stop, set `ARR_PRODUCTION_DEMO_MODE=off` (or remove it) and restart/replace **all** replicas. To stop immediately, stop the processes; changing stored environment values alone does not affect running processes. Server close stops dispatch and drains in-flight work; a transaction that committed before shutdown is retained. Stopping does not close open shifts or undo audits. Reconcile leftovers through the authorized manual workflow, not by changing the clock, deleting the ledger, or widening any window.
+
+## Clock and bounded recovery
+
+- Pacific weekdays only; Day 05:00–15:30, Swing 15:00–02:00 next day. Friday Swing keeps Friday's work date through its Saturday close. The internal timer checks immediately and then about every 30 seconds after a tick settles. It services the adapter's opening, 3-hour rotation checks, refresher start/return, and closes; there is no historical scan. Normal opening grace is 5 minutes from start; closing grace is 15 minutes from cutoff.
+- No same-process overlap. Across replicas there is no scheduler-level distributed lock: the workspace row transaction and stable run ledger serialize and reconcile writes. Failures retry only on a later tick (30, 60, then at most 120 seconds), never outside the clock bounds. A 25-second dispatch deadline prevents starting further work in that tick; it does not assert cancellation or rollback of an in-flight transaction. The scheduler connection, lock, SQL, client query, and idle-in-transaction timeouts are 5s, 2s, 5s, 7s, and 5s respectively. PostgreSQL servers with `transaction_timeout` also cap whole transactions at 15s. A timed-out tick is never overlapped; the next tick goes through the same transactional ledger rather than replaying a stored mutation.
+- Scheduler logs include only fixed service statuses and per-window aggregate counts, never row IDs, operators, approvals, backend errors or connection details. Investigate repeated failures or missed windows without repinning to whatever record is newest.
+- On an automation-owned open shift, the scheduler may acknowledge a matching correction audited to the pinned manager and resume at a later due boundary on an already-approved station/product. Acknowledgment changes only the ledger. Human preview locks, manual counts (including zero), and prior activity take precedence. Missing provenance, unapproved assignments, and manually closed shifts are left alone. Simulated gate counts remain labeled on shift timelines and do not feed reported dashboard totals or allocation eligibility.
+
+## One-time December 16, 2026 Day exception
+
+Include `catchUp` only for the separately approved December 16, 2026 **Day** shift (05:00 PST) and only with that shift's approved template. Approve both `activatedAt` and an explicit `deadline` within that exact Day window; the deadline can be at most five minutes after activation, and must be strictly before cutoff. Supply a **nonempty** list of reviewed December 15, 2026 work-date records from a separate authorized read. Each pin must match the workspace key and body ID, associate, work date, Day/Swing, positive revision, and active segment ID. Do not infer or refresh pins from a latest-record query. The exception refuses duplicate or missing records and unreviewed stale blockers in the eligible roster. Stale closes, new openings, and the ledger commit together, without simulating past counts. Preview the exact pins; if a revision, segment, permission, or lock conflicts, stop and investigate rather than refreshing the pin automatically.
+
+Leave the unchanged stanza in place through that Day shift's close grace period so its ledger can reconcile rotations, refresher, and close. Afterwards remove `catchUp` during a planned restart, without moving the forward activation clock. The scheduler cannot attach it to any other day or shift, and it cannot open a missed catch-up after its grace period. A restart reads the same ledger; no persistent backlog, replay trigger, or new exception is created.
