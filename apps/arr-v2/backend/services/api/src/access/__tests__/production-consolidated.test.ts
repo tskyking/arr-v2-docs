@@ -47,6 +47,12 @@ describe('publication and alias review regression',()=>{
  });
 });
 describe('current operational dashboard sources',()=>{
+ it('keeps simulated gate moves out of reported dashboard totals',async()=>{
+  const segment={kind:'production',start:'2026-01-02T08:00:00Z',end:'2026-01-02T09:00:00Z',stage:'Packaging',product:'Compression sleeves'};
+  await tx.put('production-shift','mixed',{workDate:date,status:'closed',segments:[{...segment,reportedMoves:0},{...segment,reportedMoves:99,countSource:'simulated'}]});
+  expect((await call('production-dashboard',{from:date,to:date},admin)).shiftDays).toMatchObject([
+   {reportedMoves:0,reportedCount:1,unreportedCount:0,operations:[{reportedMoves:0,reportedCount:1}]}]);
+ });
  it('shows new shift and FGI days with distinct labels; zero stays counted and missing stays unknown',async()=>{
   await tx.put('production-shift','dashboard-shift',{id:'dashboard-shift',workDate:date,operator:'person-1',username:'person-1',team:'Team A',status:'submitted',data:{recognition:'NEVER SHOW IN AGGREGATE'},history:[{private:'NEVER SHOW IN AGGREGATE'}],segments:[
    {kind:'waiting',start:'2026-01-02T06:00:00Z',end:'2026-01-02T07:00:00Z',stage:'Waiting for assignment',product:'',reportedMoves:999},

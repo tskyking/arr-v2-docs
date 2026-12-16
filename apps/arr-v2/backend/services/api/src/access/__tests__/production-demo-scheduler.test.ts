@@ -1,0 +1,219 @@
+import { PGlite } from '@electric-sql/pglite';
+import { Pool } from 'pg';
+import { expect, it, vi } from 'vitest';
+import { productionDemoRunKind } from '../workspace/production-demo-adapter.js';
+import { WorkspaceStore } from '../workspace/store.js';
+import { productionConfig } from '../workspace/production-model.js';
+import * as scheduler from '../production-demo-scheduler.js';
+
+const date = '2026-12-16';
+const at = (hhmm: string) => `${date}T${hhmm}:00.000Z`;
+const crew = {
+  roster: [{ operatorId: 'person-1', productId: 'family-5' }],
+  products: [{ productId: 'family-5', productRevision: 1, initialStage: productionConfig.stages[0],
+    rates: Object.fromEntries(productionConfig.stages.map(stage => [stage, 20])) }],
+};
+const config = { database: { host: 'demo-db.example.test', port: 25060, name: 'fictional' },
+  activatedAt: at('12:59'), managerId: 'manager', day: crew, swing: crew };
+const env = (approval: unknown = config): NodeJS.ProcessEnv => ({
+  ARR_PRODUCTION_DEMO_MODE: 'preview', ARR_PRODUCTION_DEMO_DATASET: 'approved_fictional_arr',
+  ARR_PRODUCTION_DEMO_APPROVAL: JSON.stringify(approval),
+  DATABASE_URL: 'postgresql://fixture:fixture@demo-db.example.test:25060/fictional?sslmode=require',
+});
+
+it('starts default-off and requires explicit mode, dataset, pinned remote PostgreSQL and complete approvals', () => {
+  expect(scheduler.readProductionDemoConfig({ DATABASE_URL: 'invalid' })).toBeUndefined();
+  expect(scheduler.readProductionDemoConfig({ ...env(), ARR_PRODUCTION_DEMO_MODE: 'off' })).toBeUndefined();
+  for (const overrides of [
+    { ARR_PRODUCTION_DEMO_MODE: 'true' }, { ARR_PRODUCTION_DEMO_DATASET: undefined }, { TSCHUTES_LOCAL: 'true' },
+    { DATABASE_URL: undefined }, { DATABASE_URL: 'sqlite:///tmp/fixture' }, { DATABASE_SSL: 'false' },
+    { DATABASE_URL: 'postgres://fixture:fixture@localhost/fictional' },
+    { DATABASE_URL: 'postgres://fixture:fixture@demo-db.example.test:25061/fictional' },
+    { DATABASE_URL: 'postgres://fixture:fixture@demo-db.example.test:25060/other' },
+    { DATABASE_URL: `${env().DATABASE_URL}&host=localhost` },
+  ]) expect(() => scheduler.readProductionDemoConfig({ ...env(), ...overrides })).toThrow('Invalid production demo scheduler configuration');
+  expect(() => scheduler.readProductionDemoConfig({ ...env({ ...config, database: { ...config.database, port: 0 } }),
+    DATABASE_URL: 'postgres://fixture:fixture@demo-db.example.test:0/fictional' })).toThrow('Invalid production demo scheduler configuration');
+  for (const approval of [{...config, activatedAt: '2026-12-16'}, {...config, activatedAt: '+012026-12-16T12:59:00.000Z'},
+    {...config, day: {}, swing: undefined},
+    {...config, day: {...crew, products: [{...crew.products[0], rates: {}} ]}}, {...config, day: undefined, swing: undefined}]) {
+    expect(() => scheduler.readProductionDemoConfig(env(approval))).toThrow('Invalid production demo scheduler configuration');
+  }
+  expect(scheduler.readProductionDemoConfig(env())?.mode).toBe('preview');
+  expect(scheduler.readProductionDemoConfig({ ...env(), ARR_PRODUCTION_DEMO_MODE: 'apply' })?.mode).toBe('apply');
+});
+
+it('requires and propagates a stable manager ID before the first write', async () => fixture(async store => {
+  expect(() => scheduler.readProductionDemoConfig(env({ ...config, managerId: undefined }))).toThrow();
+  const parsed = scheduler.readProductionDemoConfig({ ...env({ ...config, managerId: 'different-manager' }), ARR_PRODUCTION_DEMO_MODE: 'apply' })!;
+  const schedule = scheduler.createProductionDemoSchedule(store, parsed, () => new Date(at('13:00')));
+  expect(await schedule.tick()).toMatchObject([{ result: { status: 'scope_unavailable', opened: 0 } }]);
+  expect(await store.transaction(tx => tx.list(productionDemoRunKind))).toEqual([]);
+}));
+
+const ten = Array.from({ length: 10 }, (_, i) => ({ operatorId: `person-${i + 1}`, productId: 'family-5' }));
+
+const socket = process.env.ARR_DEMO_TEST_PG_SOCKET;
+if (socket && !socket.startsWith(`${process.env.TMPDIR?.replace(/\/$/, '')}/arrpg.`)) throw new Error('Use a disposable socket under TMPDIR.');
+
+async function fixture(run: (store: WorkspaceStore) => Promise<void>) {
+  const db = socket ? undefined : new PGlite();
+  const query = async (text: string, args?: unknown[]) => {
+    if (text.includes('CREATE TABLE')) { await db!.exec(text); return { rows: [] }; }
+    return db!.query(text, args);
+  };
+  const pool = socket ? new Pool({ host: socket, database: 'arr_demo_scheduler_test', port: 5432 }) : undefined;
+  const store = new WorkspaceStore(pool ?? ({ query, connect: async () => ({ query, release() {} }) } as unknown as Pool));
+  try {
+    if (pool) await pool.query('DROP TABLE IF EXISTS tschutes_v2_documents, tschutes_v2_lock CASCADE');
+    await store.transaction(async tx => {
+      await tx.put('user', 'manager', { id: 'manager', username: 'tim-mgr', role: 'manager', active: true, forms: ['arr'] });
+      await tx.put('production-settings', 'main', { teams: ['A'], crewAssignments: Object.fromEntries(ten.map(({ operatorId }) => [operatorId, { team: 'A', managerId: 'manager' }])) });
+      for (const { operatorId } of ten) await tx.put('production-operator', operatorId, { id: operatorId, username: operatorId, active: true, role: 'operator' });
+      await tx.put('production-product', 'family-5', { id: 'family-5', name: 'Fixture product', active: true, revision: 1 });
+    });
+    await run(store);
+  } finally { await pool?.end(); await db?.close(); }
+}
+
+it.skipIf(!socket)('two overlapping native PostgreSQL replica ticks claim only one durable opening', async () => fixture(async store => {
+  const parsed = scheduler.readProductionDemoConfig({ ...env(), ARR_PRODUCTION_DEMO_MODE: 'apply' })!;
+  const clock = () => new Date(at('13:00'));
+  const a = scheduler.createProductionDemoSchedule(store, parsed, clock);
+  const b = scheduler.createProductionDemoSchedule(store, parsed, clock);
+  const [[first], [second]] = await Promise.all([a.tick(), b.tick()]);
+  expect([first.result.opened, second.result.opened].sort()).toEqual([0, 1]);
+  expect(await store.transaction(tx => tx.list(productionDemoRunKind))).toHaveLength(1);
+  expect(await store.transaction(tx => tx.list('production-shift'))).toHaveLength(1);
+}));
+
+it.skipIf(!socket)('overlapping apply ticks on warm PostgreSQL connections fail closed when the workspace lock disappears', async () => fixture(async store => {
+  const { pool } = store;
+  const replica = new WorkspaceStore(pool);
+  await replica.init();
+  const firstClient = await pool.connect();
+  try {
+    (await pool.connect()).release(); // Warm a second connection before removing the lock row.
+  } finally { firstClient.release(); }
+  const documents = async () => (await pool.query('SELECT kind,id,data,created_at FROM tschutes_v2_documents ORDER BY kind,id')).rows;
+  const before = await documents();
+  expect(before.some(row => row.kind === 'production-shift' || row.kind === productionDemoRunKind)).toBe(false);
+  expect((await pool.query('DELETE FROM tschutes_v2_lock WHERE id=1')).rowCount).toBe(1);
+
+  const parsed = scheduler.readProductionDemoConfig({ ...env(), ARR_PRODUCTION_DEMO_MODE: 'apply' })!;
+  const clock = () => new Date(at('13:00'));
+  const results = await Promise.allSettled([store, replica].map(workspace => scheduler.createProductionDemoSchedule(workspace, parsed, clock).tick()));
+  for (const result of results) expect(result).toMatchObject({ status: 'rejected', reason: { message: 'Workspace unavailable' } });
+  expect(await documents()).toEqual(before);
+  expect((await pool.query('SELECT id FROM tschutes_v2_lock')).rows).toEqual([]);
+}));
+
+it('services only forward eligible shifts, including rotation, refresher, and Friday Swing close on Saturday', async () => fixture(async store => {
+  let time = '2026-12-18T22:59:59.000Z';
+  const clock = () => new Date(time);
+  const approval = { ...config, swing: { ...crew, roster: ten }, activatedAt: '2026-12-18T22:59:59.000Z' };
+  const configuration = scheduler.readProductionDemoConfig(env(approval))!;
+  const preview = scheduler.createProductionDemoSchedule(store, configuration, clock);
+  const schedule = scheduler.createProductionDemoSchedule(store, { ...configuration, mode: 'apply' }, clock);
+  const ledger = () => store.transaction(tx => tx.list(productionDemoRunKind));
+  expect(await schedule.tick()).toEqual([]);
+  time = '2026-12-18T23:00:00.000Z';
+  expect(await preview.tick()).toMatchObject([{ workDate: '2026-12-18', shift: 'swing', result: { opened: 10 } }]);
+  expect(await ledger()).toEqual([]);
+  expect(await schedule.tick()).toMatchObject([{ result: { opened: 10 } }]);
+  time = '2026-12-19T02:00:00.000Z';
+  expect(await schedule.tick()).toMatchObject([{ result: { rotated: 10 } }]);
+  time = '2026-12-19T02:30:00.000Z';
+  expect(await schedule.tick()).toMatchObject([{ result: { trainingStarted: 1 } }]);
+  time = '2026-12-19T03:00:00.000Z';
+  expect(await schedule.tick()).toMatchObject([{ result: { trainingCompleted: 1 } }]);
+  time = '2026-12-19T10:01:00.000Z';
+  expect(await schedule.tick()).toMatchObject([{ workDate: '2026-12-18', shift: 'swing', result: { closed: 10 } }]);
+  time = '2026-12-19T10:15:00.001Z';
+  expect(await schedule.tick()).toEqual([]);
+  expect(await ledger()).toHaveLength(1);
+}));
+
+it('never opens a PostgreSQL connection while off and fails closed on an unreachable binding', async () => {
+  vi.useFakeTimers();
+  const probe = vi.spyOn(Pool.prototype, 'query').mockRejectedValue(new Error('do not log a database URL'));
+  const log = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  let handle: { stop(): Promise<void> } | undefined;
+  try {
+    expect(scheduler.startHostedProductionDemoScheduler({ ...env(), ARR_PRODUCTION_DEMO_MODE: 'off' })).toBeUndefined();
+    expect(scheduler.startHostedProductionDemoScheduler({ ...env(), DATABASE_URL: undefined })).toBeUndefined();
+    expect(probe).not.toHaveBeenCalled();
+    handle = scheduler.startHostedProductionDemoScheduler(env());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(log.mock.calls).toEqual([['[production-demo] disabled: invalid configuration'], ['[production-demo] tick_failed']]);
+  } finally {
+    await handle?.stop();
+    log.mockRestore();
+    probe.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it('does not overlap ticks, backs off failures without logging details, and stops dispatching', async () => {
+  vi.useFakeTimers();
+  let finish: undefined | (() => void);
+  let calls = 0;
+  const logs: string[] = [];
+  const loop = scheduler.startProductionDemoLoop(async () => {
+    if (++calls === 1) await new Promise<void>(resolve => { finish = resolve; });
+    else throw new Error('do not log person-1 or a credential');
+  }, message => logs.push(message));
+  try {
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(calls).toBe(1);
+    expect(logs).toEqual(['tick_timed_out']);
+    finish!();
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(calls).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls).toBe(2);
+    expect(logs).toEqual(['tick_timed_out', 'tick_failed']);
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(calls).toBe(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls).toBe(3);
+  } finally {
+    finish?.();
+    await loop.stop();
+    await vi.advanceTimersByTimeAsync(240_000);
+    vi.useRealTimers();
+  }
+  expect(calls).toBe(3);
+});
+
+it('uses only exact pinned startup records and never replays the exception outside that Day window', async () => fixture(async store => {
+  const stale = { id: 'stale-id', operator: 'person-1', username: 'person-1', shift: 'day', workDate: '2026-12-15',
+    revision: 1, status: 'in_progress', team: 'A', updatedAt: '2026-12-15T13:00:00.000Z', data: {}, history: [],
+    segments: [{ id: 'stale-segment', kind: 'production', start: '2026-12-15T13:00:00.000Z', end: null }] };
+  await store.transaction(tx => tx.put('production-shift', stale.id, stale));
+  const configuration = { ...config, swing: undefined, activatedAt: at('18:00'),
+    catchUp: { workDate: date, shift: 'day', deadline: at('18:03'), close: [{ id: stale.id, revision: stale.revision,
+      segmentId: stale.segments[0].id, operatorId: stale.operator, workDate: stale.workDate, shift: 'day' as const }] } };
+  for (const catchUp of [{ ...configuration.catchUp, close: [] }, { ...configuration.catchUp, shift: 'swing' },
+    { ...configuration.catchUp, workDate: '2026-12-17' }, { ...configuration.catchUp, close: [{ id: stale.id }] },
+    { ...configuration.catchUp, deadline: undefined }, { ...configuration.catchUp, deadline: at('18:06') },
+    { ...configuration.catchUp, close: [{ ...configuration.catchUp.close[0], workDate: '2026-12-01' }] }]) {
+    expect(() => scheduler.readProductionDemoConfig(env({ ...configuration, catchUp }))).toThrow();
+  }
+  let time = at('18:04');
+  const clock = () => new Date(time);
+  const parsed = scheduler.readProductionDemoConfig({ ...env(configuration), ARR_PRODUCTION_DEMO_MODE: 'apply' })!;
+  const schedule = scheduler.createProductionDemoSchedule(store, parsed, clock);
+  expect(await schedule.tick()).toMatchObject([{ result: { status: 'missed_open', startupClosed: 0 } }]);
+  expect(await store.transaction(tx => tx.get('production-shift', stale.id))).toEqual(stale);
+  time = at('18:01');
+  const wrongRecord = { ...parsed, catchUp: { ...parsed.catchUp!, close: [{ ...parsed.catchUp!.close[0], id: 'other-id' }] } };
+  expect(await scheduler.createProductionDemoSchedule(store, wrongRecord, clock).tick()).toMatchObject([{ result: { status: 'startup_conflict' } }]);
+  expect(await schedule.tick()).toMatchObject([{ result: { startupClosed: 1, opened: 1 } }]);
+  expect(await scheduler.createProductionDemoSchedule(store, parsed, clock).tick()).toMatchObject([{ result: { startupClosed: 0, opened: 0 } }]);
+  time = at('23:30');
+  expect(await schedule.tick()).toMatchObject([{ result: { closed: 1, startupClosed: 0 } }]);
+  time = '2026-12-17T13:00:00.000Z';
+  expect(await schedule.tick()).toMatchObject([{ result: { startupClosed: 0, opened: 1 } }]);
+}));

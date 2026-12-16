@@ -173,6 +173,7 @@ export async function production(tx:WorkspaceTx,u:User|undefined,route:string,in
     d.productionMinutes+=minutes;d.downtimeMinutes+=downtime;
     let operation=d.operations.find((op:any)=>op.operation===segment.stage&&op.product===segment.product);
     if(!operation){operation={operation:segment.stage,product:segment.product,productionMinutes:0,reportedMoves:0,reportedCount:0};d.operations.push(operation);}operation.productionMinutes+=minutes;
+    if(segment.countSource==='simulated')continue;
     if(typeof segment.reportedMoves==='number'&&Number.isFinite(segment.reportedMoves)){d.reportedMoves+=segment.reportedMoves;d.reportedCount++;operation.reportedMoves+=segment.reportedMoves;operation.reportedCount++;}else d.unreportedCount++;
    }
    shiftMap.set(r.workDate,d);

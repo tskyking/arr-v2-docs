@@ -79,6 +79,14 @@ describe('allocation lifecycle and stale containment',()=>{
   return {tx,input,preview,allocation};
  }
  const range={from:'2026-10-04',to:'2026-10-04'};
+ it('excludes simulated gate moves and their synthetic segment from reported-first eligibility',async()=>{
+  const {tx,input}=await setup();
+  const shift=await tx.get('production-shift','shift-b');
+  shift.segments.unshift({...shift.segments[0],id:'simulated',reportedMoves:5000,countSource:'simulated'});
+  await tx.put('production-shift','shift-b',shift);
+  const {preview}=await productionAllocations(tx,manager,'production-allocation-preview',{...input,method:'reported-first'});
+  expect(preview).toMatchObject({canSave:true,rows:[{operator:'a',reportedMoves:400,allocated:400,minutes:180},{operator:'b',reportedMoves:null,allocated:300,minutes:240}]});
+ });
  it('excludes training/open intervals; invalidates shift correction everywhere and requires explicit revised save',async()=>{
   const {tx,input,preview,allocation}=await setup();expect(preview.rows.map((r:any)=>r.minutes)).toEqual([180,240]);expect(preview.rows.map((r:any)=>r.allocated)).toEqual([300,400]);expect(allocation.stale).toBe(false);
   const shift=await tx.get('production-shift','shift-a');shift.segments[1].end='2026-10-04T10:00:00Z';shift.revision++;await tx.put('production-shift','shift-a',shift);

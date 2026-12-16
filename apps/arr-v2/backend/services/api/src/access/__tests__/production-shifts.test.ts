@@ -157,6 +157,29 @@ describe('continuous production shifts',()=>{
   expect(s.segments[0].reportedMoves).toBeNull();expect(s.segments[0].extras.rejected).toBeUndefined();
   await expect(action(s,'segment-counts',{segmentId:first.id,gatePasses:-1,gateHolds:0})).rejects.toThrow('Gate Passes');
  });
+ it.each([{gatePasses:50,gateHolds:2},{gateHolds:2}])('keeps simulated Passes out of allocations after a Hold correction (%j)',async(input)=>{
+  let s=await start();
+  s=(await action(s,'changeover',{actualTime:at(10),assignment:{...assigned,stage:'Packaging'},reportedMoves:50,extras:{rejected:1,countType:'exact'}})).shift;
+  const segment=s.segments[0];segment.countSource='simulated';await tx.put('production-shift',s.id,s);
+  const saveCounts=(counts:object)=>action(s,'segment-counts',{segmentId:segment.id,...counts}).then(out=>out.shift);
+  const sources=()=>allocationSources(tx as unknown as WorkspaceTx,s.workDate,'Sleeves',assigned.stage);
+  s=await saveCounts(input);
+  const saved=(await call('production-shift-detail',{id:s.id})).shift;
+  expect(saved.segments[0]).toMatchObject({reportedMoves:50,countSource:'simulated',extras:{rejected:2,countType:'exact'}});
+  expect(saved.history.at(-1).after.segments[0].countSource).toBe('simulated');
+  expect(await sources()).toEqual([]);
+  s=await saveCounts({gatePasses:0});
+  expect(s.segments[0]).toMatchObject({reportedMoves:0,extras:{rejected:2,countType:'exact'}});
+  expect(s.segments[0].countSource).toBeUndefined();
+  expect(await sources()).toMatchObject([{reportedMoves:0}]);
+  s=await saveCounts({gateHolds:0});
+  expect(s.segments[0]).toMatchObject({reportedMoves:0,extras:{rejected:0}});
+  s=await saveCounts({gatePasses:''});
+  expect(s.segments[0]).toMatchObject({reportedMoves:null,extras:{rejected:0,countType:'not_counted'}});
+  s=await saveCounts({gateHolds:''});
+  expect(s.segments[0].reportedMoves).toBeNull();
+  expect(s.segments[0].extras.rejected).toBeUndefined();
+ });
  it('records optional segment counts and downtime without treating missing as zero or double subtracting training',async()=>{let s=await start({needsReadiness:true});s=(await action(s,'readiness-ready')).shift;await action(s,'readiness-confirm',{},lead);s=(await call('production-shift-detail',{id:s.id})).shift;s=(await action(s,'begin-work',{actualTime:at(9)})).shift;s=(await action(s,'end',{actualTime:at(12),reportedMoves:0,extras:{countType:'exact',rejected:2,rework:3,lot:'Fictional lot',exception:'Short stoppage',interruptionMinutes:30}})).shift;const rows=await allocationSources(tx as any,'2026-10-01','Sleeves','Cleaning / Decontamination');expect(rows).toHaveLength(1);expect(rows[0]).toMatchObject({grossMinutes:180,downtimeMinutes:30,minutes:150,reportedMoves:0});expect(s.segments[1].extras.lot).toBe('Fictional lot');});
  it('validates future dates, explicit SOP choice, and workdate corrections; reopened associates can correct their own shift',async()=>{await expect(start({workDate:'2099-01-01'})).rejects.toThrow('future');await expect(start({data:{sopClarity:undefined}})).rejects.toThrow('Select your SOP');let s=await start();s=(await action(s,'end',{actualTime:at(12)})).shift;await expect(action(s,'correct',{segments:s.segments,reason:'Not reopened'})).rejects.toThrow('permission');s=(await action(s,'reopen',{reason:'Please fix'},manager)).shift;expect((await call('production-shift-detail',{id:s.id})).shift.canCorrect).toBe(true);s=(await action(s,'correct',{segments:s.segments,workDate:'2026-09-30',reason:'Wrong date'})).shift;expect(s.workDate).toBe('2026-09-30');s=(await action(s,'submit')).shift;expect(s.status).toBe('submitted');});
 
