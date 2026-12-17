@@ -1,3 +1,4 @@
+import {productionDemoBreakRoutes} from './production-demo-breaks.js';
 import {seedProducts,catalogRoutes,resolveProduct} from './production-catalog.js';
 import {ensureProductionForms,simplifyProductionARR,formRoutes,definitionForProductionEntry} from './production-forms.js';
 import {settingsRoutes} from './production-settings.js';
@@ -57,6 +58,7 @@ export async function ensureProductionRoutingStaff(tx:WorkspaceTx) {
  const settings={...prior,crewAssignments,revision:(prior.revision||1)+1},at=now();await tx.put('production-settings','main',settings);const event=id();await tx.put('production-event',event,{id:event,at,by:'approved-routing-release',action:'Production routing staff enabled and tim-mgr assigned to all associates',enabledStaff:enabled,associateCount:associates.length,beforeRevision:prior.revision||1,afterRevision:settings.revision});await tx.put('production-migration',migration,{completedAt:at,timManagerId:tim.id,enabledStaff:enabled,associateCount:associates.length,settingsRevision:settings.revision});
 }
 export async function production(tx:WorkspaceTx,u:User|undefined,route:string,input:any,operatorToken:string,photo?:string|null):Promise<any> {
+ if(route==='production-demo-breaks-get'||route==='production-demo-breaks-save')return productionDemoBreakRoutes(tx,u,route,input);
  await seed(tx);
  await expandDemoAssociates(tx);
  await addDemoAssociateProfiles(tx);

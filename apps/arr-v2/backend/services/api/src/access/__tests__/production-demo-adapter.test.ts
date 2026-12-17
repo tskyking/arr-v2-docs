@@ -5,6 +5,7 @@ import { createProductionDemoSchedule, readProductionDemoConfig } from '../produ
 import * as adapter from '../workspace/production-demo-adapter.js';
 import { productionConfig } from '../workspace/production-model.js';
 import { shiftRoutes, type ProductionShift } from '../workspace/production-shifts.js';
+import { production } from '../workspace/production.js';
 import { WorkspaceStore } from '../workspace/store.js';
 
 const date = '2026-12-16';
@@ -331,4 +332,97 @@ it.skipIf(!socket)('native PostgreSQL serializes two overlapping ticks and a pen
   await edit;
   expect(await rotation).toMatchObject({ rotated: 0, acknowledged: 1, stale: 0 });
   expect(await rows()).toMatchObject([{ revision: 2, segments: [{ reportedMoves: 0, end: null }] }]);
+});
+
+
+const owner = { id: 'owner-id', username: 'fictional-owner', role: 'owner', active: true, forms: ['arr'] } as const;
+const defaults = [{ startMinute: 120, endMinute: 135 }, { startMinute: 270, endMinute: 300 },
+  { startMinute: 420, endMinute: 435 }, { startMinute: 540, endMinute: 555 }];
+const moved = [{ startMinute: 75, endMinute: 105 }, ...defaults.slice(1)];
+const getBreaks = 'production-demo-breaks-get', saveBreaks = 'production-demo-breaks-save';
+const control = (route: string, input: unknown = {}, role?: 'admin' | 'manager' | 'reviewer') =>
+  store.transaction(tx => production(tx, { ...owner, role: role ?? owner.role, forms: ['arr'] } as any, route, input, ''));
+const saveDay = (revision: number, slots = moved) => control(saveBreaks, { shift: 'day', revision, slots });
+
+it('seeds both Pacific demo shifts and isolates revisioned Owner edits with durable audit', async () => {
+  const seed = await control(getBreaks);
+  expect(seed.schedules).toEqual({ day: { revision: 1, slots: defaults, start: '05:00', end: '15:30' },
+    swing: { revision: 1, slots: defaults, start: '15:00', end: '02:00' } });
+  for (const role of ['admin', 'manager', 'reviewer'] as const) {
+    await expect(control(getBreaks, {}, role)).rejects.toMatchObject({ status: 403 });
+    await expect(control(saveBreaks, { shift: 'day', revision: 1, slots: moved }, role)).rejects.toMatchObject({ status: 403 });
+  }
+  for (const slots of [[], [{ startMinute: 75, endMinute: 75 }, ...defaults.slice(1)],
+    [{ startMinute: -1, endMinute: 75 }, ...defaults.slice(1)], [{ startMinute: 75.5, endMinute: 80 }, ...defaults.slice(1)],
+    [{ startMinute: 75, endMinute: 280 }, ...defaults.slice(1)], [...defaults.slice(0, 3), { startMinute: 600, endMinute: 631 }],
+    [{ startMinute: '75', endMinute: 105 }, ...defaults.slice(1)]]) {
+    await expect(control(saveBreaks, { shift: 'day', revision: 1, slots })).rejects.toMatchObject({ status: 400 });
+  }
+  await expect(control(saveBreaks, { shift: 'weekend', revision: 1, slots: moved })).rejects.toMatchObject({ status: 400 });
+  expect(await control(getBreaks)).toEqual(seed);
+  expect(await saveDay(1)).toMatchObject({ schedule: { revision: 2, slots: moved } });
+  await expect(saveDay(1, defaults)).rejects.toMatchObject({ status: 409 });
+  const overnight = [...defaults.slice(0, 3), { startMinute: 640, endMinute: 660 }];
+  expect(await control(saveBreaks, { shift: 'swing', revision: 1, slots: overnight })).toMatchObject({ schedule: { revision: 2, slots: overnight } });
+  const events = await store.transaction(tx => tx.list('production-event'));
+  expect(events.filter(e => e.action === 'demo break schedule changed')).toHaveLength(2);
+  expect(events).toContainEqual(expect.objectContaining({ by: owner.username, actorId: owner.id, shift: 'day',
+    before: { revision: 1, slots: defaults }, after: { revision: 2, slots: moved } }));
+  expect((await control(getBreaks)).schedules.day).toMatchObject({ revision: 2, slots: moved });
+});
+
+
+const detailAt = async (id: string, time: string) => {
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse(time));
+  try {
+    return (await store.readOnlyTransaction(tx => shiftRoutes(tx, { ...owner, forms: ['arr'] } as any, undefined,
+      'production-shift-detail', { id }))).shift;
+  } finally { clock.mockRestore(); }
+};
+
+it('projects only elapsed scheduler breaks, clipped across a real station change and retained after close', async () => {
+  await saveDay(1, [{ startMinute: 75, endMinute: 195 }, ...defaults.slice(1)]);
+  await runner().tick();
+  const [opened] = await rows();
+  expect((await detailAt(opened.id, at('14:10'))).simulatedBreaks).toBeUndefined();
+  expect((await detailAt(opened.id, at('14:20'))).simulatedBreaks).toBeUndefined();
+  time = at('16:00');
+  expect(await runner().tick()).toMatchObject({ rotated: 1 });
+  const [rotated] = await rows();
+  const [first, second] = rotated.segments;
+  const firstPart = { segmentId: first.id, kind: 'rest', start: at('14:15'), end: first.end };
+  const secondPart = { segmentId: second.id, kind: 'rest', start: first.end, end: at('16:15') };
+  expect((await detailAt(opened.id, time)).simulatedBreaks).toEqual([firstPart]);
+  expect((await detailAt(opened.id, at('16:15'))).simulatedBreaks).toEqual([firstPart, secondPart]);
+  await saveDay(2, defaults);
+  time = at('23:31');
+  expect(await runner().tick()).toMatchObject({ closed: 1 });
+  expect((await detailAt(opened.id, time)).simulatedBreaks.slice(0, 2)).toEqual([firstPart, secondPart]);
+  const [closed] = await rows();
+  expect(closed.segments.every(s => !Object.hasOwn(s, 'simulatedBreaks'))).toBe(true);
+});
+
+it('uses original defaults for legacy runs and omits annotations for matching manual and startup-close-only records', async () => {
+  await runner().tick();
+  const [opened] = await rows();
+  const manualId = 'manual-same-window';
+  await store.transaction(async tx => {
+    const ledger = await tx.get(adapter.productionDemoRunKind, `${date}:day`);
+    delete ledger.breakSchedule;
+    await tx.put(adapter.productionDemoRunKind, `${date}:day`, ledger);
+    await tx.put('production-shift', manualId, { ...opened, id: manualId, history: [],
+      segments: [{ ...opened.segments[0], end: at('18:00') }], status: 'closed' });
+  });
+  await saveDay(1);
+  expect((await detailAt(opened.id, at('16:00'))).simulatedBreaks).toEqual([
+    { segmentId: opened.segments[0].id, kind: 'rest', start: at('15:00'), end: at('15:15') },
+  ]);
+  expect((await detailAt(manualId, at('18:00'))).simulatedBreaks).toBeUndefined();
+  time = at('23:31');
+  await runner().tick();
+  const rowsAfter = await rows();
+  const closed = rowsAfter.find(r => r.id === opened.id)!;
+  await store.transaction(tx => tx.put('production-shift', manualId, { ...closed, id: manualId, history: closed.history.slice(1) }));
+  expect((await detailAt(manualId, time)).simulatedBreaks).toBeUndefined();
+  expect((await detailAt(opened.id, time)).simulatedBreaks[0]).toMatchObject({ start: at('15:00') });
 });

@@ -1,3 +1,4 @@
+import {simulatedStationBreaks} from './production-demo-break-timeline.js';
 import {check,id,now,text,type User} from './model.js';
 import {validDate,workToday,dayOffset,productionConfig,pacificShiftStart,pacificShiftEnd} from './production-model.js';
 import type {WorkspaceTx} from './store.js';
@@ -344,7 +345,12 @@ export async function shiftRoutes(tx:WorkspaceTx,u:User|undefined,o:Operator|und
   const operator=text(input.operator,100);check(supervisorAccess(operator),'Assigned Supervisor access required.',403);const ids=assignedIds(operator,'leadIds','leadId'),users=await tx.list<User>('user');return{leads:users.filter(v=>ids.includes(v.id)&&v.active&&['lead','reviewer'].includes(v.role)&&v.forms.includes('arr')).map(v=>({id:v.id,username:v.username}))};
  }
  const r=await record();
- if(route==='production-shift-detail')return visible(r)?{shift:safe(r)}:{readiness:narrow(r)};
+ if(route==='production-shift-detail'){
+  if(!visible(r))return{readiness:narrow(r)};
+  const shift=safe(r),simulatedBreaks=await simulatedStationBreaks(tx,r,Date.now());
+  if(simulatedBreaks.length)shift.simulatedBreaks=simulatedBreaks;
+  return{shift};
+ }
  check(route==='production-shift-action','Unknown shift operation.',404);check(input.revision===r.revision,'Shift changed. Refresh before saving.',409);
  const action=text(input.action,60),before={status:r.status,segments:structuredClone(r.segments),readiness:structuredClone(r.readiness),data:structuredClone(r.data),workDate:r.workDate,shift:r.shift};
  if(action==='readiness-confirm'){

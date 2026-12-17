@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
 import { dayOffset, pacificShiftEnd, pacificShiftStart, workToday } from './production-model.js';
 
-export type DemoShift = 'day' | 'swing';
+import { defaultDemoBreakSchedule, demoBreakKinds, type DemoBreakSchedule, type DemoBreakShift } from './production-demo-breaks.js';
+
+export type DemoShift = DemoBreakShift;
 export type DemoTimeRange = Readonly<{ start: string; end: string }>;
-export type DemoShiftWindow = DemoTimeRange & Readonly<{ workDate: string; shift: DemoShift }>;
+export type DemoShiftWindow = DemoTimeRange & Readonly<{ workDate: string; shift: DemoShift; breakSchedule?: DemoBreakSchedule }>;
 
 /** `workDate` is the Pacific date the shift starts, including overnight Swing. */
 export function demoShiftWindow(workDate: string, shift: DemoShift): DemoShiftWindow | null {
@@ -104,13 +106,12 @@ export function planDemoCloseout(window: DemoShiftWindow, row: DemoShiftSnapshot
   return { ...active.guard, boundaries, closeAt: window.end };
 }
 
-const breaks = [[120, 15, 'rest'], [270, 30, 'meal'], [420, 15, 'rest'], [540, 15, 'rest']] as const;
 export type DemoBreakRange = DemoTimeRange & Readonly<{ kind: 'rest' | 'meal' }>;
 
 export function demoBreakRanges(window: DemoShiftWindow): DemoBreakRange[] {
   const start = Date.parse(window.start);
-  return breaks.map(([offset, duration, kind]) => ({
-    kind, start: iso(start + offset * MINUTE), end: iso(start + (offset + duration) * MINUTE),
+  return (window.breakSchedule ?? defaultDemoBreakSchedule).slots.map(({ startMinute, endMinute }, index) => ({
+    kind: demoBreakKinds[index], start: iso(start + startMinute * MINUTE), end: iso(start + endMinute * MINUTE),
   }));
 }
 
