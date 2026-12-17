@@ -12,7 +12,8 @@ import {
 } from './production-shifts.js';
 import type { WorkspaceStore } from './store.js';
 
-export const productionDemoRunKind = 'arr-demo-production-run';
+import { defaultDemoBreakSchedule, productionDemoRunKind, readDemoBreakSchedule, type DemoBreakSchedule } from './production-demo-breaks.js';
+export { productionDemoRunKind } from './production-demo-breaks.js';
 const service = 'arr-demo-shift-automation';
 const source = 'fictional_demo_automation' as const;
 const minute = 60_000;
@@ -41,6 +42,7 @@ type Account = { id: string; username: string; active: boolean; role: string; pr
 type Cursor = { id: string; revision: number; segmentId: string; productId: string; stage: string;
   round: number | null; openedAt: string; manualProtection?: DemoManualProtection };
 type Run = { approval: ProductionDemoApproval; managerId: string; owned: Record<string, Cursor>;
+  breakSchedule?: DemoBreakSchedule;
   refreshers?: Record<string, { start: string; end: string; completedAt?: string }> };
 
 export function validProductionDemoStartup(startup: NonNullable<ProductionDemoApproval['startup']>, activatedAt: string,
@@ -147,15 +149,15 @@ export function createProductionDemoAdapter(store: WorkspaceStore, input: Produc
   const { enabled, mode = 'preview' } = options;
   validateApproval(approval);
   const { workDate, shift, activatedAt } = approval;
-  const window = demoShiftWindow(workDate, shift);
+  const baseWindow = demoShiftWindow(workDate, shift);
   const key = `${workDate}:${shift}`;
   const activation = instant(activatedAt);
   return {
     async tick() {
       const result = { status: 'ok', mode, opened: 0, outOfScope: 0, conflicts: 0, stale: 0, acknowledged: 0, rotated: 0, cleanup: 0, closed: 0, locked: 0, startupClosed: 0, trainingStarted: 0, trainingCompleted: 0 };
-      if (enabled !== true || !window || (!approval.startup && !approval.handoff && activation > instant(window.start))) return { ...result, status: 'inactive' };
+      if (enabled !== true || !baseWindow || (!approval.startup && !approval.handoff && activation > instant(baseWindow.start))) return { ...result, status: 'inactive' };
       return store[mode === 'apply' ? 'transaction' : 'readOnlyTransaction'](async tx => {
-        const now = clock().getTime(), start = instant(window.start);
+        const now = clock().getTime(), start = instant(baseWindow.start);
         if (!(now >= Math.max(start, activation))) return { ...result, status: 'inactive' };
         const at = new Date(now).toISOString();
         const staff = (await tx.entries('user')).filter(({ data }) => data.username === 'tim-mgr');
@@ -169,6 +171,9 @@ export function createProductionDemoAdapter(store: WorkspaceStore, input: Produc
           return { ...result, status: 'approval_changed' };
         }
         const exception = approval.handoff ?? approval.startup;
+        const breakSchedule = existing ? existing.breakSchedule ?? defaultDemoBreakSchedule
+          : approval.handoff ? defaultDemoBreakSchedule : await readDemoBreakSchedule(tx, shift);
+        const window: DemoShiftWindow = { ...baseWindow, breakSchedule };
         const openDeadline = exception ? instant(exception.deadline) : start + 5 * minute;
         if (!existing && (now >= instant(window.end) || now > openDeadline)) {
           return { ...result, status: approval.handoff ? 'handoff_expired' : 'missed_open' };
@@ -203,7 +208,7 @@ export function createProductionDemoAdapter(store: WorkspaceStore, input: Produc
           if ((await tx.list<{ workDate: string; shift: string; items: { operator: string }[] }>('production-shift-quick-exclusion'))
               .some(r => r.workDate === workDate && r.shift === shift && r.items.some(item => eligibleAccounts.has(item.operator)))) return conflict;
           const keyed = new Map(records.map(({ key, data }) => [key, data]));
-          const run: Run = { approval, managerId: manager.id, owned: {} };
+          const run: Run = { approval, managerId: manager.id, owned: {}, breakSchedule };
           for (const pin of pins) {
             const row = keyed.get(pin.id), segment = row?.segments[0], audit = row?.history[0];
             if (!row || row.id !== pin.id || row.operator !== pin.operatorId || row.username !== pin.operatorId ||
@@ -340,7 +345,7 @@ export function createProductionDemoAdapter(store: WorkspaceStore, input: Produc
           return result;
         }
         if (guards.start(workDate, shift, new Set(eligibleAccounts.keys()))) return { ...result, status: 'preview_locked' };
-        const run: Run = { approval, managerId: manager.id, owned: {} };
+        const run: Run = { approval, managerId: manager.id, owned: {}, breakSchedule };
         const conflicts = await tx.productionShiftStartConflicts(workDate, [...eligibleAccounts.keys()]);
         const excluded = new Set((await tx.list<{ workDate: string; shift: string; items: { operator: string }[] }>('production-shift-quick-exclusion'))
           .filter(r => r.workDate === workDate && r.shift === shift).flatMap(r => r.items.map(item => item.operator)));

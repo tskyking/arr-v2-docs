@@ -1,3 +1,4 @@
+import { production } from '../workspace/production.js';
 import { PGlite } from '@electric-sql/pglite';
 import { Pool, type PoolClient } from 'pg';
 import { expect, it, vi } from 'vitest';
@@ -456,4 +457,33 @@ it.skipIf(!socket)('serializes a handoff behind a committed human revision and c
   const results = (await Promise.all([store, replica].map(workspace => scheduler.createProductionDemoSchedule(workspace, config, clock).tick()))).flat();
   expect(results.filter(({ result }) => 'adopted' in result && result.adopted === 20)).toHaveLength(1);
   expect(await store.readOnlyTransaction(tx => tx.list(productionDemoRunKind))).toHaveLength(1);
+}));
+
+
+it('pins Swing edits against later saves and uses the same breaks for gate time and refresher overlap', async () => fixture(async store => {
+  let time = '2026-12-18T23:00:00.000Z';
+  const approval = { ...config, swing: { ...crew, roster: ten }, activatedAt: '2026-12-18T22:59:59.000Z' };
+  const configuration = scheduler.readProductionDemoConfig(env(approval))!;
+  const schedule = scheduler.createProductionDemoSchedule(store, { ...configuration, mode: 'apply' }, () => new Date(time));
+  const save = (revision: number, pairs: number[][]) => store.transaction(tx => production(tx,
+    { id: 'fixture-owner', username: 'fixture-owner', role: 'owner' } as any, 'production-demo-breaks-save',
+    { shift: 'swing', revision, slots: pairs.map(([startMinute, endMinute]) => ({ startMinute, endMinute })) }, ''));
+  await save(1, [[75, 150], [225, 255], [420, 435], [540, 555]]);
+  expect(await schedule.tick()).toMatchObject([{ result: { opened: 10 } }]);
+  await save(2, [[120, 135], [270, 300], [420, 435], [540, 555]]);
+  time = '2026-12-19T02:00:00.000Z';
+  expect(await schedule.tick()).toMatchObject([{ result: { rotated: 10 } }]);
+  time = '2026-12-19T02:30:00.000Z';
+  expect(await schedule.tick()).toMatchObject([{ result: { trainingStarted: 0 } }]);
+  time = '2026-12-19T10:01:00.000Z';
+  expect(await schedule.tick()).toMatchObject([{ result: { closed: 10 } }]);
+  const records = await store.transaction(tx => tx.list<ProductionShift>('production-shift'));
+  expect(records).toHaveLength(10);
+  for (const row of records) {
+    expect(row.segments.every(v => v.kind === 'production' && v.countSource === 'simulated')).toBe(true);
+    expect(row.segments.reduce((total, v) => total + (v.extras?.interruptionMinutes ?? 0), 0)).toBe(135);
+  }
+  const ledger = await store.readOnlyTransaction(tx => tx.get(productionDemoRunKind, '2026-12-18:swing'));
+  expect(ledger.breakSchedule).toMatchObject({ revision: 2, slots: [{ startMinute: 75, endMinute: 150 },
+    { startMinute: 225, endMinute: 255 }, { startMinute: 420, endMinute: 435 }, { startMinute: 540, endMinute: 555 }] });
 }));
