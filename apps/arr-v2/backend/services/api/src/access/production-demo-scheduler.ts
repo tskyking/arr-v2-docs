@@ -1,6 +1,7 @@
 import { isIP } from 'node:net';
 import { Pool } from 'pg';
-import { createProductionDemoAdapter, productionDemoStartupDate, validProductionDemoStartup, type ProductionDemoApproval } from './workspace/production-demo-adapter.js';
+import { createProductionDemoAdapter, productionDemoHandoffDate, productionDemoStartupDate, validProductionDemoHandoff,
+  validProductionDemoStartup, type ProductionDemoApproval } from './workspace/production-demo-adapter.js';
 import { demoShiftWindow } from './workspace/production-demo-planning.js';
 import { dayOffset, productionConfig, workToday } from './workspace/production-model.js';
 import { WorkspaceStore } from './workspace/store.js';
@@ -11,6 +12,7 @@ type Crew = Pick<ProductionDemoApproval, 'roster' | 'products'>;
 type Config = Readonly<{
   mode: 'preview' | 'apply'; activatedAt: string; managerId: string;
   day?: Crew; swing?: Crew; catchUp?: NonNullable<ProductionDemoApproval['startup']>;
+  handoff?: NonNullable<ProductionDemoApproval['handoff']>;
   database: { host: string; port: number; database: string; user: string; password: string; ca?: string };
 }>;
 
@@ -52,7 +54,7 @@ export function readProductionDemoConfig(env: NodeJS.ProcessEnv): Config | undef
       !env.ARR_PRODUCTION_DEMO_APPROVAL || env.ARR_PRODUCTION_DEMO_APPROVAL.length > 32_768) throw invalid();
   try {
     const raw: unknown = JSON.parse(env.ARR_PRODUCTION_DEMO_APPROVAL);
-    if (!record(raw) || !only(raw, ['database', 'activatedAt', 'managerId', 'day', 'swing', 'catchUp']) || !token(raw.managerId) ||
+    if (!record(raw) || !only(raw, ['database', 'activatedAt', 'managerId', 'day', 'swing', 'catchUp', 'handoff']) || !token(raw.managerId) ||
         !record(raw.database) || !only(raw.database, ['host', 'port', 'name']) || !utcTimestamp(raw.activatedAt) ||
         (!raw.day && !raw.swing)) throw invalid();
     const url = new URL(env.DATABASE_URL);
@@ -74,7 +76,16 @@ export function readProductionDemoConfig(env: NodeJS.ProcessEnv): Config | undef
           !validProductionDemoStartup({ deadline: c.deadline, close: c.close }, activatedAt, day.roster)) throw invalid();
       catchUp = { deadline: c.deadline, close: c.close };
     }
-    return { mode, activatedAt, managerId: raw.managerId, day, swing, catchUp, database: { host, port, database, user, password, ca: env.ARR_PRODUCTION_DEMO_DATABASE_CA || env.TSCHUTES_DATABASE_CA } };
+    let handoff: Config['handoff'];
+    if (raw.handoff !== undefined) {
+      const h = raw.handoff;
+      if (!day || catchUp || !record(h) || !only(h, ['workDate', 'shift', 'deadline', 'records']) ||
+          h.workDate !== productionDemoHandoffDate || h.shift !== 'day' || !utcTimestamp(h.deadline) || !Array.isArray(h.records) ||
+          !h.records.every(pin => record(pin) && only(pin, ['id', 'revision', 'segmentId', 'operatorId', 'productId', 'stage'])) ||
+          !validProductionDemoHandoff({ deadline: h.deadline, records: h.records }, activatedAt, day.roster)) throw invalid();
+      handoff = { deadline: h.deadline, records: h.records };
+    }
+    return { mode, activatedAt, managerId: raw.managerId, day, swing, catchUp, handoff, database: { host, port, database, user, password, ca: env.ARR_PRODUCTION_DEMO_DATABASE_CA || env.TSCHUTES_DATABASE_CA } };
   } catch {
     throw invalid();
   }
@@ -96,9 +107,11 @@ export function createProductionDemoSchedule(store: WorkspaceStore, config: Conf
         if (!crew || !window) continue;
         const start = Date.parse(window.start), end = Date.parse(window.end);
         const startup = shift === 'day' && workDate === productionDemoStartupDate ? catchUp : undefined;
-        if ((!startup && start < activation) || time < start || time > end + 15 * minute) continue;
+        const handoff = shift === 'day' && workDate === productionDemoHandoffDate ? config.handoff : undefined;
+        if ((!startup && !handoff && start < activation) || time < start || time > end + 15 * minute) continue;
         const adapter = createProductionDemoAdapter(store, {
           scope, activatedAt, managerId: config.managerId, workDate, shift, ...crew, ...(startup ? { startup } : {}),
+          ...(handoff ? { handoff } : {}),
         }, { enabled: true, mode }, clock);
         outcomes.push({ workDate, shift, result: await adapter.tick() });
       }

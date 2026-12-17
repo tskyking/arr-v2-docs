@@ -28,7 +28,10 @@ Approval JSON structure (notation only; **no production values are supplied**):
             products: [{ productId, productRevision, initialStage, rates }] },
   catchUp?: { workDate: "2026-12-16", shift: "day",
               deadline: UTC timestamp in YYYY-MM-DDTHH:mm:ss.sssZ form,
-              close: [{ id, revision, segmentId, operatorId, workDate, shift }] }
+              close: [{ id, revision, segmentId, operatorId, workDate, shift }] },
+  handoff?: { workDate: "2026-12-17", shift: "day",
+              deadline: UTC timestamp in YYYY-MM-DDTHH:mm:ss.sssZ form,
+              records: [{ id, revision, segmentId, operatorId, productId, stage }] }
 }
 ```
 
@@ -54,3 +57,9 @@ At least one explicitly approved shift template is required. An omitted template
 Include `catchUp` only for the separately approved December 16, 2026 **Day** shift (05:00 PST) and only with that shift's approved template. Approve both `activatedAt` and an explicit `deadline` within that exact Day window; the deadline can be at most five minutes after activation, and must be strictly before cutoff. Supply a **nonempty** list of reviewed December 15, 2026 work-date records from a separate authorized read. Each pin must match the workspace key and body ID, associate, work date, Day/Swing, positive revision, and active segment ID. Do not infer or refresh pins from a latest-record query. The exception refuses duplicate or missing records and unreviewed stale blockers in the eligible roster. Stale closes, new openings, and the ledger commit together, without simulating past counts. Preview the exact pins; if a revision, segment, permission, or lock conflicts, stop and investigate rather than refreshing the pin automatically.
 
 Leave the unchanged stanza in place through that Day shift's close grace period so its ledger can reconcile rotations, refresher, and close. Afterwards remove `catchUp` during a planned restart, without moving the forward activation clock. The scheduler cannot attach it to any other day or shift, and it cannot open a missed catch-up after its grace period. A restart reads the same ledger; no persistent backlog, replay trigger, or new exception is created.
+
+## One-time December 17, 2026 Day handoff
+
+Use `handoff` (not `catchUp`) only for the 20 December 17 Day records already manually opened at effective **05:00 PST**. Set `activatedAt` strictly after that start and `deadline` at or after activation but strictly before the first rotation at **08:00 PST**. Supply one reviewed pin per Day roster member. Each `id` must match both storage key and body ID; use the original revision 1 and pin the single open production segment, its catalog product, and its actual stage (not necessarily the template's future starting stage). The scheduler verifies the `start` audit against the pinned manager and the current opening snapshot. Any divergence, overlapping preview, or competing record blocks the full handoff. Do not change pins just to clear a blocker.
+
+Require a preview with `adopted: 20`, `opened: 0`, and `conflicts: 0` before apply. Preview's `adopted` count is prospective. Apply rechecks the exact set under the shared write lock and initializes only the ledger; it does not revise, open, or rewrite any shift. Subsequent ticks service the claimed Day records normally, preserving the original manager audit. Leave the exact approval unchanged through Day's close grace period; then remove only `handoff`. An expired handoff without a ledger stays unapplied; the forward activation clock and ordinary opening checks still govern Swing and subsequent shifts. An associate with any Day record for the same work date remains ineligible for Swing, even after Day closes.

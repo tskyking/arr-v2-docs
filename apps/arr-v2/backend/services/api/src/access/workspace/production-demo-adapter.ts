@@ -22,6 +22,9 @@ const pinToken = (value: unknown): value is string => typeof value === 'string' 
 export const productionDemoStartupDate = '2026-12-16';
 export const productionDemoStaleDate = '2026-12-15';
 const startupWindow = demoShiftWindow(productionDemoStartupDate, 'day')!;
+export const productionDemoHandoffDate = '2026-12-17';
+const handoffWindow = demoShiftWindow(productionDemoHandoffDate, 'day')!;
+const handoffCutoff = instant(demoRotationRounds(handoffWindow)[0].dueAt);
 
 type ProductApproval = Readonly<{ productId: string; productRevision: number; initialStage: string; rates: Readonly<Record<string, number>> }>;
 export type ProductionDemoApproval = Readonly<{
@@ -30,6 +33,8 @@ export type ProductionDemoApproval = Readonly<{
   products: readonly ProductApproval[];
   startup?: Readonly<{ deadline: string; close: readonly Readonly<{ id: string; revision: number; segmentId: string;
     operatorId: string; workDate: string; shift: DemoShift }>[] }>;
+  handoff?: Readonly<{ deadline: string; records: readonly Readonly<{ id: string; revision: number; segmentId: string;
+    operatorId: string; productId: string; stage: string }>[] }>;
 }>;
 export type ProductionDemoOptions = Readonly<{ enabled?: boolean; mode?: 'apply' | 'preview' }>;
 type Account = { id: string; username: string; active: boolean; role: string; profile?: { firstName?: string; lastName?: string } };
@@ -49,11 +54,23 @@ export function validProductionDemoStartup(startup: NonNullable<ProductionDemoAp
       c.workDate === productionDemoStaleDate && ['day', 'swing'].includes(c.shift) && roster.some(r => r.operatorId === c.operatorId));
 }
 
+export function validProductionDemoHandoff(handoff: NonNullable<ProductionDemoApproval['handoff']>, activatedAt: string,
+  roster: ProductionDemoApproval['roster']) {
+  const activation = instant(activatedAt), deadline = instant(handoff.deadline), pins = handoff.records;
+  return activation > instant(handoffWindow.start) && deadline >= activation && deadline < handoffCutoff &&
+    pins.length === 20 && pins.length === roster.length && (['id', 'segmentId', 'operatorId'] as const).every(field =>
+      new Set(pins.map(pin => pin[field])).size === pins.length) &&
+    pins.every(pin => pinToken(pin.id) && pinToken(pin.segmentId) && pin.revision === 1 &&
+      roster.some(r => r.operatorId === pin.operatorId && r.productId === pin.productId) && productionConfig.stages.includes(pin.stage));
+}
+
 function validateApproval(approval: ProductionDemoApproval) {
   const products = new Map(approval.products.map(p => [p.productId, p]));
   if (approval.scope !== 'approved_fictional_arr' || !pinToken(approval.managerId) || !['day', 'swing'].includes(approval.shift) ||
       (approval.startup !== undefined && (approval.workDate !== productionDemoStartupDate || approval.shift !== 'day' ||
         !validProductionDemoStartup(approval.startup, approval.activatedAt, approval.roster))) ||
+      (approval.handoff !== undefined && (approval.startup || approval.workDate !== productionDemoHandoffDate || approval.shift !== 'day' ||
+        !validProductionDemoHandoff(approval.handoff, approval.activatedAt, approval.roster))) ||
       !Number.isFinite(instant(approval.activatedAt)) || !approval.roster.length ||
       new Set(approval.roster.map(a => a.operatorId)).size !== approval.roster.length ||
       products.size !== approval.products.length || approval.roster.some(a => !fictional.test(a.operatorId) || !products.has(a.productId) ||
@@ -136,7 +153,7 @@ export function createProductionDemoAdapter(store: WorkspaceStore, input: Produc
   return {
     async tick() {
       const result = { status: 'ok', mode, opened: 0, outOfScope: 0, conflicts: 0, stale: 0, acknowledged: 0, rotated: 0, cleanup: 0, closed: 0, locked: 0, startupClosed: 0, trainingStarted: 0, trainingCompleted: 0 };
-      if (enabled !== true || !window || (!approval.startup && activation > instant(window.start))) return { ...result, status: 'inactive' };
+      if (enabled !== true || !window || (!approval.startup && !approval.handoff && activation > instant(window.start))) return { ...result, status: 'inactive' };
       return store[mode === 'apply' ? 'transaction' : 'readOnlyTransaction'](async tx => {
         const now = clock().getTime(), start = instant(window.start);
         if (!(now >= Math.max(start, activation))) return { ...result, status: 'inactive' };
@@ -151,8 +168,11 @@ export function createProductionDemoAdapter(store: WorkspaceStore, input: Produc
         if (existing && (existing.managerId !== manager.id || !isDeepStrictEqual(existing.approval, approval))) {
           return { ...result, status: 'approval_changed' };
         }
-        const openDeadline = approval.startup ? instant(approval.startup.deadline) : start + 5 * minute;
-        if (!existing && (now >= instant(window.end) || now > openDeadline)) return { ...result, status: 'missed_open' };
+        const exception = approval.handoff ?? approval.startup;
+        const openDeadline = exception ? instant(exception.deadline) : start + 5 * minute;
+        if (!existing && (now >= instant(window.end) || now > openDeadline)) {
+          return { ...result, status: approval.handoff ? 'handoff_expired' : 'missed_open' };
+        }
         const end = instant(window.end);
         if (existing && !Object.keys(existing.owned).length) return result;
         if (existing && now > end + 15 * minute) return { ...result, status: 'missed_close' };
@@ -173,6 +193,39 @@ export function createProductionDemoAdapter(store: WorkspaceStore, input: Produc
         result.outOfScope = approval.roster.length - eligibleAccounts.size;
         const products = new Map(approval.products.map(p => [p.productId, p]));
         const guards = await productionShiftPreviewGuards(tx, now);
+        if (!existing && approval.handoff) {
+          const pins = approval.handoff.records;
+          const conflict = { ...result, status: 'handoff_conflict', conflicts: 1 };
+          if (result.outOfScope) return conflict;
+          if (guards.start(workDate, shift, new Set(eligibleAccounts.keys()))) return { ...result, status: 'preview_locked' };
+          const records = await tx.productionShiftStartupCandidates<ProductionShift>(pins.map(pin => pin.id), [...eligibleAccounts.keys()], workDate);
+          if (records.length !== pins.length) return conflict;
+          if ((await tx.list<{ workDate: string; shift: string; items: { operator: string }[] }>('production-shift-quick-exclusion'))
+              .some(r => r.workDate === workDate && r.shift === shift && r.items.some(item => eligibleAccounts.has(item.operator)))) return conflict;
+          const keyed = new Map(records.map(({ key, data }) => [key, data]));
+          const run: Run = { approval, managerId: manager.id, owned: {} };
+          for (const pin of pins) {
+            const row = keyed.get(pin.id), segment = row?.segments[0], audit = row?.history[0];
+            if (!row || row.id !== pin.id || row.operator !== pin.operatorId || row.username !== pin.operatorId ||
+                row.team !== eligibleAccounts.get(pin.operatorId)?.team || row.workDate !== workDate || row.shift !== shift ||
+                row.status !== 'in_progress' || row.revision !== pin.revision || row.segments.length !== 1 ||
+                !segment || segment.id !== pin.segmentId || segment.kind !== 'production' || segment.end !== null ||
+                segment.start !== window.start || segment.productId !== pin.productId || segment.stage !== pin.stage ||
+                segment.station !== pin.stage || segment.product !== catalog.get(pin.productId)?.name ||
+                row.history.length !== 1 || !audit || audit.action !== 'start' || audit.before !== null || audit.automation ||
+                audit.actorId !== manager.id || audit.by !== manager.username || audit.role !== 'manager' ||
+                audit.at !== row.updatedAt || !(instant(audit.at) >= start && instant(audit.at) <= now) ||
+                !isDeepStrictEqual(audit.after, productionShiftSnapshot(row))) return conflict;
+            if (guards.row(row)) return { ...result, status: 'preview_locked' };
+            run.owned[pin.operatorId] = { id: pin.id, revision: pin.revision, segmentId: pin.segmentId,
+              productId: pin.productId, stage: pin.stage, round: null, openedAt: window.start };
+          }
+          // Recheck after database reads and pin validation, under the same lock as manual writes.
+          const claimTime = clock().getTime();
+          if (!(claimTime >= activation && claimTime <= openDeadline)) return { ...result, status: 'handoff_expired' };
+          if (mode === 'apply') await tx.put(productionDemoRunKind, key, run);
+          return { ...result, adopted: pins.length };
+        }
         if (existing) {
           const snapshots = await tx.getMany<ProductionShift>('production-shift', Object.values(existing.owned).map(c => c.id));
           const eligible = approval.roster.flatMap(({ operatorId, productId, reassignmentProductIds }) => {
