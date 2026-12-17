@@ -1,5 +1,5 @@
 import { PGlite } from '@electric-sql/pglite';
-import { Pool } from 'pg';
+import { Pool, type PoolClient } from 'pg';
 import { expect, it, vi } from 'vitest';
 import { productionDemoRunKind } from '../workspace/production-demo-adapter.js';
 import { WorkspaceStore } from '../workspace/store.js';
@@ -41,6 +41,33 @@ it('starts default-off and requires explicit mode, dataset, pinned remote Postgr
   }
   expect(scheduler.readProductionDemoConfig(env())?.mode).toBe('preview');
   expect(scheduler.readProductionDemoConfig({ ...env(), ARR_PRODUCTION_DEMO_MODE: 'apply' })?.mode).toBe('apply');
+});
+
+it.each([
+  ['scheduler CA', { ARR_PRODUCTION_DEMO_DATABASE_CA: 'fixture scheduler PEM', TSCHUTES_DATABASE_CA: 'fixture shared PEM' }, 'fixture scheduler PEM'],
+  ['shared fallback', { TSCHUTES_DATABASE_CA: 'fixture shared PEM' }, 'fixture shared PEM'],
+  ['empty override', { ARR_PRODUCTION_DEMO_DATABASE_CA: '', TSCHUTES_DATABASE_CA: 'fixture shared PEM' }, 'fixture shared PEM'],
+  ['default trust', {}, undefined],
+])('keeps scheduler TLS verification strict with %s', async (_label, overrides, ca) => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(at('12:58')));
+  let ssl: unknown;
+  const probe = vi.spyOn(Pool.prototype, 'query').mockImplementation(async function (this: Pool) {
+    ssl = this.options.ssl;
+    return { rows: [] };
+  });
+  const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+  const handle = scheduler.startHostedProductionDemoScheduler({ ...env(), ...overrides });
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ssl).toEqual(ca ? { rejectUnauthorized: true, ca } : { rejectUnauthorized: true });
+    expect(info.mock.calls[0]).toEqual(['[production-demo] database_verified']);
+  } finally {
+    await handle?.stop();
+    info.mockRestore();
+    probe.mockRestore();
+    vi.useRealTimers();
+  }
 });
 
 it('requires and propagates a stable manager ID before the first write', async () => fixture(async store => {
@@ -146,7 +173,7 @@ it('never opens a PostgreSQL connection while off and fails closed on an unreach
     handle = scheduler.startHostedProductionDemoScheduler(env());
     await vi.advanceTimersByTimeAsync(0);
     expect(probe).toHaveBeenCalledTimes(1);
-    expect(log.mock.calls).toEqual([['[production-demo] disabled: invalid configuration'], ['[production-demo] tick_failed']]);
+    expect(log.mock.calls).toEqual([['[production-demo] disabled: invalid configuration'], ['[production-demo] tick_failed database_connection']]);
   } finally {
     await handle?.stop();
     log.mockRestore();
@@ -154,6 +181,59 @@ it('never opens a PostgreSQL connection while off and fails closed on an unreach
     vi.useRealTimers();
   }
 });
+
+const privateFailure = (code?: string) => Object.assign(new Error('fixture private password, host and record ID'), {
+  code, detail: 'fixture private SQL detail', table: 'fixture private table',
+  cause: new Error('fixture private CA'),
+});
+
+it.each([
+  ['ERR_TLS_CERT_ALTNAME_INVALID', 'database_tls'],
+  ['UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'database_tls'],
+  ['ECONNREFUSED', 'database_network'],
+  ['ENOTFOUND', 'database_network'],
+  ['28P01', 'database_auth'],
+  ['constructor', 'database_connection'],
+  ['fixture private code', 'database_connection'],
+])('logs only the fixed startup category for %s', async (code, category) => {
+  await expectStartupFailure(async () => { throw privateFailure(code); }, category);
+});
+
+const validWorkspaceRow = { name: config.database.name, has_documents: true, has_transaction_timeout: true };
+
+it.each([
+  { probe: 'failed SQL', rows: undefined, category: 'workspace_check' },
+  { probe: 'missing lock row', rows: [], category: 'workspace_unavailable' },
+  { probe: 'missing documents table', rows: [{ ...validWorkspaceRow, has_documents: false }], category: 'workspace_unavailable' },
+  { probe: 'unexpected database', rows: [{ ...validWorkspaceRow, name: 'fixture private database' }], category: 'workspace_unavailable' },
+  { probe: 'session setup failure', rows: [validWorkspaceRow], category: 'database_session_setup' },
+])('logs only the fixed startup category for $probe', async ({ rows, category }) => {
+  const query = vi.fn().mockRejectedValue(privateFailure('42501'));
+  if (rows) query.mockResolvedValueOnce({ rows });
+  await expectStartupFailure(async function (this: Pool) {
+    await this.options.onConnect!({ query } as unknown as PoolClient);
+  }, category);
+  expect(query).toHaveBeenCalledTimes(category === 'database_session_setup' ? 2 : 1);
+});
+
+async function expectStartupFailure(probe: (this: Pool) => Promise<never | void>, category: string) {
+  vi.useFakeTimers();
+  const query = vi.spyOn(Pool.prototype, 'query').mockImplementation(probe);
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+  const handle = scheduler.startHostedProductionDemoScheduler(env());
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(warn.mock.calls).toEqual([[`[production-demo] tick_failed ${category}`]]);
+    expect(info).not.toHaveBeenCalled();
+  } finally {
+    await handle?.stop();
+    query.mockRestore();
+    warn.mockRestore();
+    info.mockRestore();
+    vi.useRealTimers();
+  }
+}
 
 it('does not overlap ticks, backs off failures without logging details, and stops dispatching', async () => {
   vi.useFakeTimers();

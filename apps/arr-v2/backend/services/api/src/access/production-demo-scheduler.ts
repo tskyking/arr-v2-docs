@@ -74,7 +74,7 @@ export function readProductionDemoConfig(env: NodeJS.ProcessEnv): Config | undef
           !validProductionDemoStartup({ deadline: c.deadline, close: c.close }, activatedAt, day.roster)) throw invalid();
       catchUp = { deadline: c.deadline, close: c.close };
     }
-    return { mode, activatedAt, managerId: raw.managerId, day, swing, catchUp, database: { host, port, database, user, password, ca: env.TSCHUTES_DATABASE_CA } };
+    return { mode, activatedAt, managerId: raw.managerId, day, swing, catchUp, database: { host, port, database, user, password, ca: env.ARR_PRODUCTION_DEMO_DATABASE_CA || env.TSCHUTES_DATABASE_CA } };
   } catch {
     throw invalid();
   }
@@ -107,9 +107,45 @@ export function createProductionDemoSchedule(store: WorkspaceStore, config: Conf
   };
 }
 
+type FailureCategory = 'database_tls' | 'database_network' | 'database_auth' | 'database_connection' |
+  'workspace_check' | 'workspace_unavailable' | 'database_session_setup';
+
+class SchedulerFailure extends Error {
+  constructor(readonly category: FailureCategory) { super(category); }
+}
+
+function startupFailure(error: unknown): SchedulerFailure {
+  if (error instanceof SchedulerFailure) return error;
+  // Match exact known codes; never log the code or other driver/server fields.
+  switch (record(error) ? error.code : undefined) {
+    case 'ERR_TLS_CERT_ALTNAME_INVALID':
+    case 'CERT_HAS_EXPIRED':
+    case 'CERT_NOT_YET_VALID':
+    case 'DEPTH_ZERO_SELF_SIGNED_CERT':
+    case 'SELF_SIGNED_CERT_IN_CHAIN':
+    case 'UNABLE_TO_GET_ISSUER_CERT':
+    case 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY':
+    case 'UNABLE_TO_VERIFY_LEAF_SIGNATURE':
+      return new SchedulerFailure('database_tls');
+    case 'ENOTFOUND':
+    case 'EAI_AGAIN':
+    case 'ECONNREFUSED':
+    case 'ECONNRESET':
+    case 'ETIMEDOUT':
+    case 'EHOSTUNREACH':
+    case 'ENETUNREACH':
+      return new SchedulerFailure('database_network');
+    case '28000':
+    case '28P01':
+      return new SchedulerFailure('database_auth');
+    default:
+      return new SchedulerFailure('database_connection');
+  }
+}
+
 /** Run the next tick only after this one settles, even if it has passed its deadline. */
 export function startProductionDemoLoop(tick: (signal: AbortSignal) => Promise<void>,
-  report: (status: 'tick_timed_out' | 'tick_failed') => void) {
+  report: (status: 'tick_timed_out' | 'tick_failed', category?: FailureCategory) => void) {
   const cadence = 30_000;
   let stopped = false, failures = 0;
   let pending: ReturnType<typeof setTimeout> | undefined;
@@ -124,8 +160,8 @@ export function startProductionDemoLoop(tick: (signal: AbortSignal) => Promise<v
       if (!stopped) report('tick_timed_out');
     }, 25_000);
     deadline.unref();
-    running = Promise.resolve().then(() => current.signal.aborted ? undefined : tick(current.signal)).catch(() => {
-      if (!stopped && !failed) report('tick_failed');
+    running = Promise.resolve().then(() => current.signal.aborted ? undefined : tick(current.signal)).catch((error: unknown) => {
+      if (!stopped && !failed) report('tick_failed', error instanceof SchedulerFailure ? error.category : undefined);
       failed = true;
     }).finally(() => {
       clearTimeout(deadline);
@@ -160,9 +196,11 @@ export function startHostedProductionDemoScheduler(env = process.env) {
       const { rows: [row] } = await client.query(`SELECT current_database() AS name,
         current_setting('transaction_timeout', true) IS NOT NULL AS has_transaction_timeout,
         to_regclass('public.tschutes_v2_documents') IS NOT NULL AS has_documents
-        FROM public.tschutes_v2_lock WHERE id=1`);
-      if (row?.name !== database.database || !row.has_documents) throw new Error('Workspace unavailable');
-      if (row.has_transaction_timeout) await client.query('SET transaction_timeout = 15000');
+        FROM public.tschutes_v2_lock WHERE id=1`).catch(() => { throw new SchedulerFailure('workspace_check'); });
+      if (row?.name !== database.database || !row.has_documents) throw new SchedulerFailure('workspace_unavailable');
+      if (row.has_transaction_timeout) {
+        await client.query('SET transaction_timeout = 15000').catch(() => { throw new SchedulerFailure('database_session_setup'); });
+      }
     },
   });
   pool.on('error', () => console.warn('[production-demo] idle_connection_error'));
@@ -171,7 +209,8 @@ export function startHostedProductionDemoScheduler(env = process.env) {
   let previous = new Map<string, string>();
   const loop = startProductionDemoLoop(async (signal) => {
     if (!ready) {
-      await pool.query('SELECT 1');
+      try { await pool.query('SELECT 1'); }
+      catch (error) { throw startupFailure(error); }
       if (signal.aborted) return;
       ready = true;
       console.info('[production-demo] database_verified');
@@ -186,6 +225,6 @@ export function startHostedProductionDemoScheduler(env = process.env) {
       if (summary !== previous.get(key)) console.info('[production-demo]', key, summary);
     }
     previous = current;
-  }, status => console.warn(`[production-demo] ${status}`));
+  }, (status, category) => console.warn(`[production-demo] ${status}${category ? ` ${category}` : ''}`));
   return { async stop() { await loop.stop(); await pool.end(); } };
 }
