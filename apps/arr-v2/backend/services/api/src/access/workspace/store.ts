@@ -107,15 +107,15 @@ export class WorkspaceTx {
     // true = existing shift on the requested date (takes precedence); false = open on another date.
     return new Map(result.rows.map(row => [row.operator, row.same_day]));
   }
-  async productionShiftStartupCandidates<T>(ids: readonly string[], operators: readonly string[]) {
-    // Include mismatched body IDs and competing open records, not just rows addressed by the pins.
+  async productionShiftStartupCandidates<T>(ids: readonly string[], operators: readonly string[], workDate?: string) {
+    // Include mismatched body IDs and competing open records; handoff also checks all same-date records.
     const { rows } = await this.db.query<{ key: string; data: T }>(
       `SELECT id AS key,data FROM tschutes_v2_documents
        WHERE kind='production-shift' AND (id=ANY($1::text[]) OR data->>'id'=ANY($1::text[])
-         OR (data->>'operator'=ANY($2::text[]) AND EXISTS (
+         OR (data->>'operator'=ANY($2::text[]) AND (data->>'workDate'=$3 OR EXISTS (
            SELECT 1 FROM jsonb_array_elements(data->'segments') AS segment
            WHERE COALESCE(segment->'end', 'null'::jsonb) IN ('null', '""', 'false', '0')
-         )))`, [ids, operators]);
+         ))))`, [ids, operators, workDate ?? null]);
     return rows;
   }
   async entries(kind: string): Promise<{ key: string; data: any }[]> {

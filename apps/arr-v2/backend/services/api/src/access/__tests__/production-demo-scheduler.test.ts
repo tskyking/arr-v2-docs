@@ -4,6 +4,7 @@ import { expect, it, vi } from 'vitest';
 import { productionDemoRunKind } from '../workspace/production-demo-adapter.js';
 import { WorkspaceStore } from '../workspace/store.js';
 import { productionConfig } from '../workspace/production-model.js';
+import { productionFormSnapshot, reviseProductionShift, type ProductionShift } from '../workspace/production-shifts.js';
 import * as scheduler from '../production-demo-scheduler.js';
 
 const date = '2026-12-16';
@@ -296,4 +297,163 @@ it('uses only exact pinned startup records and never replays the exception outsi
   expect(await schedule.tick()).toMatchObject([{ result: { closed: 1, startupClosed: 0 } }]);
   time = '2026-12-17T13:00:00.000Z';
   expect(await schedule.tick()).toMatchObject([{ result: { startupClosed: 0, opened: 1 } }]);
+}));
+
+const handoffDate = '2026-12-17';
+const handoffAt = (hhmm: string) => `${handoffDate}T${hhmm}:00.000Z`;
+const handoffRoster = Array.from({ length: 20 }, (_, i) => ({ operatorId: `person-${i + 1}`, productId: 'family-5' }));
+const handoffRows = () => handoffRoster.map(({ operatorId, productId }, i) => {
+  const stage = productionConfig.stages[i % productionConfig.stages.length];
+  const row: ProductionShift = { id: `shift-fixture-${i}`, operator: operatorId, username: operatorId, team: 'A',
+    workDate: handoffDate, shift: 'day', status: 'in_progress', revision: 0, createdAt: handoffAt('14:00'),
+    updatedAt: handoffAt('14:00'), readiness: null, data: {}, shares: {}, history: [], formSnapshot: productionFormSnapshot(undefined),
+    segments: [{ id: `segment-fixture-${i}`, kind: 'production', start: handoffAt('13:00'), end: null,
+      stage, station: stage, product: 'Fixture product', productId, reportedMoves: null }] };
+  reviseProductionShift(row, 'start', null, 'Fixture supervisor opened Day.',
+    { by: 'tim-mgr', actorId: 'manager', role: 'manager', at: handoffAt('14:00') });
+  return row;
+});
+const handoffApproval = { ...config, day: { ...crew, roster: handoffRoster }, activatedAt: handoffAt('14:01'),
+  swing: { ...crew, roster: [{ operatorId: 'person-21', productId: 'family-5' }] },
+  handoff: { workDate: handoffDate, shift: 'day', deadline: handoffAt('15:55'),
+    records: handoffRows().map(row => ({ id: row.id, revision: row.revision, operatorId: row.operator,
+      segmentId: row.segments[0].id, productId: row.segments[0].productId!, stage: row.segments[0].stage })) } };
+
+async function seedHandoff(store: WorkspaceStore) {
+  const rows = handoffRows();
+  await store.transaction(async tx => {
+    await tx.put('production-settings', 'main', { teams: ['A'], crewAssignments: Object.fromEntries([...handoffRoster, ...handoffApproval.swing.roster].map(({ operatorId }) =>
+      [operatorId, { team: 'A', managerId: 'manager' }])) });
+    await tx.put('production-operator', 'person-21', { id: 'person-21', username: 'person-21', active: true, role: 'operator' });
+    for (const row of rows) {
+      await tx.put('production-operator', row.operator, { id: row.operator, username: row.username, active: true, role: 'operator' });
+      await tx.put('production-shift', row.id, row);
+    }
+  });
+  return rows;
+}
+
+it('previews the pinned Day handoff read-only, claims only the ledger, and services the existing rows', async () => fixture(async store => {
+  const rows = await seedHandoff(store);
+  const shifts = () => store.readOnlyTransaction(tx => tx.getMany<ProductionShift>('production-shift', rows.map(row => row.id)));
+  const ledger = () => store.readOnlyTransaction(tx => tx.list(productionDemoRunKind));
+  const before = await shifts();
+  let time = handoffAt('14:02');
+  const parsed = scheduler.readProductionDemoConfig(env(handoffApproval))!;
+  const preview = scheduler.createProductionDemoSchedule(store, parsed, () => new Date(time));
+  const apply = scheduler.createProductionDemoSchedule(store, { ...parsed, mode: 'apply' }, () => new Date(time));
+  expect(await preview.tick()).toMatchObject([{ result: { adopted: 20, opened: 0, conflicts: 0 } }]);
+  expect(await ledger()).toEqual([]);
+  expect(await shifts()).toEqual(before);
+  expect(await apply.tick()).toMatchObject([{ result: { adopted: 20, opened: 0, rotated: 0 } }]);
+  expect(await shifts()).toEqual(before);
+  expect(await ledger()).toHaveLength(1);
+  expect(await apply.tick()).toMatchObject([{ result: { opened: 0, rotated: 0 } }]);
+  time = handoffAt('16:00');
+  expect(await apply.tick()).toMatchObject([{ result: { rotated: 20 } }]);
+  const after = await shifts();
+  expect([...after.values()].every(row => row.history[1].role === 'service' && row.segments[0].countSource === 'simulated')).toBe(true);
+  for (const [id, row] of after) expect(row.history[0]).toEqual(before.get(id)?.history[0]);
+  time = handoffAt('16:30');
+  expect(await apply.tick()).toMatchObject([{ result: { trainingStarted: 2 } }]);
+  time = handoffAt('17:00');
+  expect(await apply.tick()).toMatchObject([{ result: { trainingCompleted: 2 } }]);
+  time = handoffAt('23:00');
+  expect((await apply.tick()).find(entry => entry.shift === 'swing')).toMatchObject({ result: { opened: 1 } });
+  time = handoffAt('23:30');
+  expect((await apply.tick()).find(entry => entry.shift === 'day')).toMatchObject({ result: { closed: 20 } });
+  time = '2026-12-18T13:00:00.000Z';
+  expect(await apply.tick()).toMatchObject([{ workDate: '2026-12-18', shift: 'day', result: { opened: 20 } }]);
+}));
+
+it('rejects handoff approvals outside the exact scope or without complete unique pins', () => {
+  const handoff = handoffApproval.handoff, [first, second] = handoff.records;
+  expect(() => scheduler.readProductionDemoConfig(env({ ...handoffApproval, activatedAt: handoffAt('13:00') })))
+    .toThrow('Invalid production demo scheduler configuration');
+  for (const patch of [{ workDate: '2026-12-18' }, { shift: 'swing' }, { deadline: handoffAt('16:00') },
+    { deadline: handoffAt('14:00') }, { records: [] }, { records: handoff.records.slice(1) },
+    ...[{ id: second.id }, { segmentId: second.segmentId }, { operatorId: second.operatorId }, { id: '' }, { revision: 2 },
+      { productId: 'another-product' }, { stage: 'unapproved' }, { unrecognized: true }]
+      .map(pin => ({ records: [{ ...first, ...pin }, ...handoff.records.slice(1)] }))]) {
+    expect(() => scheduler.readProductionDemoConfig(env({ ...handoffApproval, handoff: { ...handoff, ...patch } })))
+      .toThrow('Invalid production demo scheduler configuration');
+  }
+});
+
+it('rechecks handoff pins, conflicts, guards, and deadline before any write', async () => fixture(async store => {
+  const [row] = await seedHandoff(store);
+  const parsed = scheduler.readProductionDemoConfig(env(handoffApproval))!;
+  const preview = scheduler.createProductionDemoSchedule(store, parsed, () => new Date(handoffAt('14:02')));
+  const config = { ...parsed, mode: 'apply' as const };
+  const apply = scheduler.createProductionDemoSchedule(store, config, () => new Date(handoffAt('14:02')));
+  const put = (changed: ProductionShift) => store.transaction(tx => tx.put('production-shift', row.id, changed));
+  const blocked = async (status: string, schedule = apply) => {
+    const original = await store.readOnlyTransaction(tx => tx.entries('production-shift'));
+    expect(await schedule.tick()).toMatchObject([{ result: { status, opened: 0 } }]);
+    expect(await store.readOnlyTransaction(tx => tx.list(productionDemoRunKind))).toEqual([]);
+    expect(await store.readOnlyTransaction(tx => tx.entries('production-shift'))).toEqual(original);
+  };
+  expect(await preview.tick()).toMatchObject([{ result: { adopted: 20 } }]);
+  for (const change of [
+    { revision: 2 }, { id: 'not-the-storage-key' }, { operator: 'person-30' }, { status: 'closed' as const },
+    ...[{ id: 'different-segment' }, { start: handoffAt('13:01') }, { end: handoffAt('14:01') }]
+      .map(segment => ({ segments: [{ ...row.segments[0], ...segment }] })),
+    { segments: [...row.segments, { ...row.segments[0], id: 'second-open-segment' }] },
+    ...[{ actorId: 'another-manager' }, { role: 'service' }, { action: 'late-start' }, { after: null }]
+      .map(audit => ({ history: [{ ...row.history[0], ...audit }] })),
+  ]) {
+    await put({ ...row, ...change });
+    await blocked('handoff_conflict');
+  }
+  await put(row);
+  const competitor = 'competing-record';
+  for (const other of [{ ...row, id: competitor, workDate: '2026-12-16' },
+    { ...row, id: competitor, shift: 'swing', status: 'closed', segments: [{ ...row.segments[0], end: handoffAt('14:01') }] },
+    { ...row, workDate: '2026-12-01', operator: 'person-30', status: 'closed', segments: [] }]) {
+    await store.transaction(tx => tx.put('production-shift', competitor, other));
+    await blocked('handoff_conflict');
+  }
+  await store.transaction(tx => tx.remove('production-shift', competitor));
+  await store.transaction(tx => tx.put('production-shift-test-c-bulk-lock', 'fixture-lock',
+    { expiresAt: handoffAt('14:03'), advances: [{ id: row.id }] }));
+  await blocked('preview_locked');
+  await store.transaction(tx => tx.remove('production-shift-test-c-bulk-lock', 'fixture-lock'));
+  await store.transaction(tx => tx.put('production-shift-quick-exclusion', 'fixture-exclusion',
+    { workDate: handoffDate, shift: 'day', items: [{ operator: row.operator }] }));
+  await blocked('handoff_conflict');
+  await store.transaction(tx => tx.remove('production-shift-quick-exclusion', 'fixture-exclusion'));
+  let reads = 0;
+  await blocked('handoff_expired', scheduler.createProductionDemoSchedule(store, config,
+    () => new Date(++reads < 3 ? handoffAt('15:55') : handoffAt('15:56'))));
+}));
+
+it.skipIf(!socket)('serializes a handoff behind a committed human revision and claims only once across replicas', async () => fixture(async store => {
+  const [row] = await seedHandoff(store);
+  const parsed = scheduler.readProductionDemoConfig(env(handoffApproval))!;
+  const config = { ...parsed, mode: 'apply' as const };
+  const clock = () => new Date(handoffAt('14:02'));
+  const replica = new WorkspaceStore(store.pool);
+  await replica.init();
+  const manual = await store.pool.connect();
+  let pending: ReturnType<ReturnType<typeof scheduler.createProductionDemoSchedule>['tick']> | undefined;
+  try {
+    const { rows: [{ pid }] } = await manual.query('SELECT pg_backend_pid() AS pid');
+    await manual.query('BEGIN');
+    await manual.query('SELECT id FROM tschutes_v2_lock WHERE id = 1 FOR UPDATE');
+    pending = scheduler.createProductionDemoSchedule(replica, config, clock).tick();
+    await expect.poll(async () => (await store.pool.query(`SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+      WHERE $1 = ANY(pg_blocking_pids(pid))) AS blocked`, [pid])).rows[0].blocked).toBe(true);
+    await manual.query("UPDATE tschutes_v2_documents SET data = jsonb_set(data, '{revision}', '2') WHERE kind = 'production-shift' AND id = $1", [row.id]);
+    await manual.query('COMMIT');
+    expect(await pending).toMatchObject([{ result: { status: 'handoff_conflict' } }]);
+    expect(await store.readOnlyTransaction(tx => tx.list(productionDemoRunKind))).toEqual([]);
+  } finally {
+    await manual.query('ROLLBACK');
+    manual.release();
+    await pending?.catch(() => {});
+  }
+  await store.transaction(tx => tx.put('production-shift', row.id, row));
+  const results = (await Promise.all([store, replica].map(workspace => scheduler.createProductionDemoSchedule(workspace, config, clock).tick()))).flat();
+  expect(results.filter(({ result }) => 'adopted' in result && result.adopted === 20)).toHaveLength(1);
+  expect(await store.readOnlyTransaction(tx => tx.list(productionDemoRunKind))).toHaveLength(1);
 }));
