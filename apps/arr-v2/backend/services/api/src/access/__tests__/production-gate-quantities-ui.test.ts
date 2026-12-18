@@ -28,7 +28,7 @@ describe('gate quantity controls', () => {
 
   it('places each production-segment caret on its timing line instead of a third row', async () => {
     const [source, styles] = await Promise.all([readFile(sourcePath, 'utf8'), readFile(stylePath, 'utf8')]);
-    expect(source).toContain("reportedQuantities(v,editable&&s.status!=='closed',segmentTiming(v))");
+    expect(source).toContain("reportedQuantities(v,editable&&s.status!=='closed',segmentTiming(v,s.simulatedBreaks))");
     expect(source).toContain("v.kind==='production'?reportedQuantities");
     expect(styles).toContain('.reported-quantities{margin-top:0;');
     expect(styles).toContain('.reported-quantities summary{cursor:pointer;display:flex;align-items:center;');
