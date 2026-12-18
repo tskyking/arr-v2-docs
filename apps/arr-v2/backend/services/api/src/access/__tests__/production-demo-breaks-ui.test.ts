@@ -17,8 +17,14 @@ const shift = (id: string, status: string, operator: string, end: string | null,
   ], simulatedBreaks, data: {}, history: [], shares: {}, readiness: null,
 });
 const rest = (segmentId: string, start: string, end: string) => ({ segmentId, kind: 'rest', start: date(start), end: date(end) });
+const overnight = '2026-12-17T';
+const closed = shift('closed', 'closed', 'person-2', '23:00', [rest('closed-2', '17:30', '18:00'),
+  rest('closed-2', '19:55', '20:05'), { segmentId: 'closed-3', kind: 'rest', start: overnight + '07:55:00.000Z', end: overnight + '08:05:00.000Z' }]);
+closed.segments.push({ ...segment('closed-3', 'Sorting', '23:00', null), end: overnight + '09:00:00.000Z' });
+const manual = shift('manual', 'in_progress', 'person-3', null);
+manual.segments[0].kind = 'training';
 const shifts = [shift('live', 'in_progress', 'person-1', null, [rest('live-1', '15:00', '15:10'), rest('live-2', '15:10', '15:15')]),
-  shift('closed', 'closed', 'person-2', '23:00', [rest('closed-2', '17:30', '18:00')]), shift('manual', 'in_progress', 'person-3', null)];
+  closed, manual];
 const file = (name: string) => readFile(new URL(`../public/${name}`, import.meta.url), 'utf8');
 
 async function fixture(context: BrowserContext, role: 'admin' | 'owner') {
@@ -53,7 +59,7 @@ async function fixture(context: BrowserContext, role: 'admin' | 'owner') {
     return route.fulfill({ json: {} });
   });
   await page.route('https://arr.test/', route => route.fulfill({ contentType: 'text/html',
-    body: `<style>${css}</style>${html.match(/<body>([\s\S]*)<\/body>/)?.[1] || ''}` }));
+    body: html.replace(/<script\b[^>]*><\/script>/g, '').replace(/<link rel="stylesheet"[^>]*>/, `<style>${css}</style>`) }));
   await page.goto('https://arr.test/');
   await page.addScriptTag({ content: qr });
   await page.addScriptTag({ content: js });
@@ -61,40 +67,104 @@ async function fixture(context: BrowserContext, role: 'admin' | 'owner') {
     stale: () => { schedules = { ...schedules, day: { ...schedules.day, revision: schedules.day.revision + 1 } }; } };
 }
 
-browserIt('renders elapsed breaks under the matching stations, in readable red in either preference', async () => {
+const visibleTiming = (element: Element) => {
+  const copy = element.cloneNode(true) as Element;
+  copy.querySelectorAll('.sr-only, [aria-hidden=true]').forEach(child => child.remove());
+  return copy.textContent;
+};
+
+browserIt('renders compact elapsed breaks between the start and end of each matching station', async () => {
   const browser = await chromium.launch({ executablePath });
   try {
     const { page } = await fixture(await browser.newContext({ reducedMotion: 'reduce' }), 'owner');
     await page.locator('[data-shift=live]').click();
     const live = page.locator('#shift-live');
     const breakLines = live.locator('.simulated-station-break');
-    await expect.poll(() => breakLines.allTextContents()).toEqual([
-      'Break (simulated) · Dec 16, 7:00 AM PT — Dec 16, 7:10 AM PT',
-      'Break (simulated) · Dec 16, 7:10 AM PT — Dec 16, 7:15 AM PT',
+    const timings = live.locator('.shift-timeline summary > small');
+    await expect.poll(() => timings.evaluateAll(elements => elements.map(el => el.textContent))).toHaveLength(2);
+    expect.soft(await Promise.all((await breakLines.all()).map(breakLine => breakLine.evaluate(visibleTiming)))).toEqual([
+      '(Break (sim): 7:00–7:10 AM)', '(Break (sim): 7:10–7:15 AM)',
     ]);
-    expect(await live.locator('.shift-timeline li').allTextContents()).toEqual([
-      expect.stringMatching(/Inspection.*Break \(simulated\).*7:00 AM.*7:10 AM/),
-      expect.stringMatching(/Packaging.*Break \(simulated\).*7:10 AM.*7:15 AM/),
+    expect.soft(await Promise.all((await timings.all()).map(row => row.evaluate(visibleTiming)))).toEqual([
+      expect.stringMatching(/^Dec 16, 6:00 AM PT — \(Break \(sim\): 7:00–7:10 AM\) — Dec 16, 7:10 AM PT · · /),
+      expect.stringMatching(/^Dec 16, 7:10 AM PT — \(Break \(sim\): 7:10–7:15 AM\) — Now · · /),
     ]);
+    const accessibleTiming = await timings.first().ariaSnapshot();
+    expect.soft(accessibleTiming.match(/\bsim(?:ulated)?\b/g)).toEqual(['sim']);
+    const breakTypography = [];
     for (const mode of ['light', 'dark'] as const) {
       await page.emulateMedia({ colorScheme: mode });
       const contrast = await breakLines.first().evaluate(el => {
         const rgb = (color: string) => color.match(/\d+/g)!.map(Number);
         const luminance = (values: number[]) => values.map(v => v / 255).map(v => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)
           .reduce((total, v, i) => total + v * [0.2126, 0.7152, 0.0722][i], 0);
-        const style = getComputedStyle(el), text = rgb(style.color), background = rgb(style.backgroundColor);
+        const style = getComputedStyle(el), text = rgb(style.color);
+        let surface = el;
+        while (getComputedStyle(surface).backgroundColor === 'rgba(0, 0, 0, 0)' && surface.parentElement) surface = surface.parentElement;
+        const background = rgb(getComputedStyle(surface).backgroundColor);
         const a = luminance(text), b = luminance(background);
-        return { red: text[0] > text[1] && text[0] > text[2], ratio: (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) };
+        return { red: text[0] > text[1] && text[0] > text[2], ratio: (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05),
+          display: style.display, background: style.backgroundColor, fontSize: parseFloat(style.fontSize),
+          weights: [el, ...el.querySelectorAll('time')].map(node => Number(getComputedStyle(node).fontWeight)),
+          stationFontSize: parseFloat(getComputedStyle(el.closest('li')!.querySelector('strong')!).fontSize) };
       });
       expect(contrast.red).toBe(true);
       expect(contrast.ratio).toBeGreaterThanOrEqual(4.5);
+      expect(contrast.display).toBe('inline');
+      expect(contrast.background).toBe('rgba(0, 0, 0, 0)');
+      expect(contrast.fontSize).toBeLessThan(contrast.stationFontSize);
+      expect.soft(contrast.weights).toEqual([400, 400, 400]);
+      breakTypography.push(contrast);
     }
     await page.locator('[data-shift=manual]').click();
     await page.locator('#shift-manual .shift-timeline').waitFor();
     expect(await page.locator('#shift-manual .simulated-station-break').count()).toBe(0);
+    const trainingTypography = await page.locator('#shift-manual .segment-training').evaluate(el => {
+      const style = getComputedStyle(el);
+      return { size: parseFloat(style.fontSize), weight: Number(style.fontWeight) };
+    });
+    for (const { fontSize, weights } of breakTypography) {
+      expect.soft(fontSize).toBeLessThanOrEqual(trainingTypography.size);
+      for (const weight of weights) expect.soft(weight).toBeLessThanOrEqual(trainingTypography.weight);
+    }
+    expect(await page.locator('#shift-manual .shift-timeline summary > small').last().evaluate(visibleTiming)).toMatch(/^Dec 16, 7:10 AM PT — Now · · /);
     await page.getByRole('checkbox', { name: 'Hide closed' }).uncheck();
     await page.locator('[data-shift=closed]').click();
-    await expect.poll(() => page.locator('#shift-closed .simulated-station-break').textContent()).toContain('9:30 AM PT — Dec 16, 10:00 AM PT');
+    expect(await page.locator('#shift-closed .shift-timeline summary > small').nth(1).evaluate(visibleTiming))
+      .toMatch(/^Dec 16, 7:10 AM PT — \(Break \(sim\): 9:30–10:00 AM\) — \(Break \(sim\): 11:55 AM–12:05 PM\) — Dec 16, 3:00 PM PT · · /);
+  } finally { await browser.close(); }
+}, 20000);
+
+browserIt('keeps both meridiems across noon and midnight as archived timing wraps on a phone', async () => {
+  const browser = await chromium.launch({ executablePath });
+  try {
+    const { page } = await fixture(await browser.newContext({ reducedMotion: 'reduce', viewport: { width: 320, height: 800 } }), 'owner');
+    await page.getByRole('checkbox', { name: 'Hide closed' }).uncheck();
+    await page.locator('[data-shift=closed]').click();
+    const timings = page.locator('#shift-closed .shift-timeline summary > small');
+    const noon = timings.nth(1), midnight = timings.nth(2);
+    expect(await noon.evaluate(visibleTiming)).toContain('(Break (sim): 11:55 AM–12:05 PM)');
+    expect(await midnight.evaluate(visibleTiming)).toMatch(/^Dec 16, 3:00 PM PT — \(Break \(sim\): 11:55 PM–12:05 AM\) — Dec 17, 1:00 AM PT · · /);
+    expect(await midnight.locator('time').evaluateAll(elements => elements.map(el => el.getAttribute('datetime'))))
+      .toEqual([overnight + '07:55:00.000Z', overnight + '08:05:00.000Z']);
+    for (const timing of [noon, midnight]) {
+      const layout = await timing.evaluate(el => {
+        const range = document.createRange();
+        const row = el.closest('li')!.getBoundingClientRect();
+        const text = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
+          acceptNode: node => node.parentElement!.closest('.sr-only') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+        });
+        const fragments: DOMRect[] = [];
+        while (text.nextNode()) {
+          range.selectNodeContents(text.currentNode);
+          fragments.push(...Array.from(range.getClientRects()));
+        }
+        return { wraps: fragments.some(rect => rect.top >= fragments[0].bottom),
+          overflow: fragments.filter(rect => rect.left < row.left || rect.right > Math.min(row.right, innerWidth))
+            .map(rect => ({ left: rect.left, right: rect.right, rowLeft: row.left, rowRight: row.right, viewport: innerWidth })) };
+      });
+      expect(layout).toEqual({ wraps: true, overflow: [] });
+    }
   } finally { await browser.close(); }
 }, 20000);
 

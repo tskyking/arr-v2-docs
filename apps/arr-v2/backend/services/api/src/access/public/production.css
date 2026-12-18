@@ -129,7 +129,6 @@ body.arr-intro-open{overflow:hidden}.arr-intro-dialog{width:min(1180px,calc(100v
 /* Owner-only associate profile editing. */
 .associate-admin-row{gap:1rem}.associate-actions{display:flex;justify-content:flex-end;gap:.45rem;flex-wrap:wrap}.associate-actions button{margin:0}.associate-profile-dialog{width:min(520px,calc(100vw - 2rem));max-height:calc(100dvh - 2rem);padding:0;border:0;border-radius:16px;background:var(--paper);color:var(--ink);box-shadow:0 24px 70px #0006}.associate-profile-dialog::backdrop{background:#08282dcc}.associate-profile-form{padding:1.25rem}.associate-profile-form h2{margin-top:0}.associate-profile-form fieldset{border:0;padding:0;margin:0}.associate-profile-form fieldset:disabled{opacity:.7}.associate-profile-form .error{color:var(--red);font-weight:700}.associate-profile-form .actions{justify-content:flex-end}@media(max-width:640px){.associate-admin-row{align-items:flex-start}.associate-actions{width:100%;justify-content:flex-start}.associate-profile-dialog{width:calc(100vw - 1rem)}}
 
-/* Model-only schedule annotation; give it its own high-contrast surface in either preference. */
-.shift-timeline .simulated-station-break{display:table;margin:.28rem 0 .08rem;padding:.15rem .42rem;border-radius:.35rem;color:#a01932;background-color:#fff0f2;font-weight:650}
-@media (prefers-color-scheme:dark){.shift-timeline .simulated-station-break{color:#ff9faa;background-color:#421321}}
+/* Model-only annotation on the existing light timeline surface. */
+.shift-timeline .simulated-station-break{color:var(--red);font-weight:normal}
 .demo-break-form fieldset{min-width:0}
