@@ -98,13 +98,13 @@ async function fixture() {
       // Rotate which steps are worked, with two main products and incidental catalog products.
       // The third slot is a zero-net transition. Blank and numeric zero remain distinct.
       const at = (mins: number) => new Date(Date.parse(`${workDate}T16:00:00Z`) + mins * 60000).toISOString();
-      const segments = [0, 1, 2, 3, 4].map(slot => {
-        const family = FGI_BASE[slot === 0 ? 0 : slot === 1 || slot === 2 ? 1 : 2 + (associate % 15)][0];
-        const stage = slot === 2 || (slot === 1 && associate < 3) ? packaging : stages[(associate + offset + slot + stages.length) % stages.length];
-        const start = [0, 135, 270, 275, 390][slot], end = [135, 270, 275, 390, 510][slot];
-        const reportedMoves = slot === 2 ? null : [null, 0, 25][associate % 3];
-        const interruptionMinutes = slot === 2 || (slot === 1 && associate === 0) ? end - start : (associate + offset + 9) % 9;
-        return { id: String(slot), kind: 'production', stage, start: at(start), end: at(end), product: family, productId: productIds.get(family), reportedMoves, extras: { interruptionMinutes } };
+      const segments = [0, 1, 2, 3, 4, ...(associate === 2 ? [5] : [])].map(slot => {
+        const family = FGI_BASE[slot === 0 ? 0 : slot === 1 || slot === 2 || slot === 5 ? 1 : 2 + (associate % 15)][0];
+        const stage = slot === 2 || slot === 5 || (slot === 1 && associate < 3) ? packaging : stages[(associate + offset + slot + stages.length) % stages.length];
+        const start = [0, 135, 270, 275, 390, 510][slot], end = [135, 270, 275, 390, 510, 540][slot];
+        const reportedMoves = slot === 2 ? null : slot === 5 ? 9 : [null, 0, 25][associate % 3];
+        const interruptionMinutes = slot === 5 ? 10 : slot === 2 || (slot === 1 && associate === 0) ? end - start : (associate + offset + 9) % 9;
+        return { id: String(slot), kind: 'production', stage, start: at(start), end: at(end), product: family, productId: productIds.get(family), reportedMoves, extras: { interruptionMinutes }, ...(slot === 5 ? { countSource: 'simulated' } : {}) };
       });
       return { id, data: { id, operator, username: operator, workDate, team: 'Team A', status: 'closed', shift: 'day', revision: 2, segments, shares: {}, history: [] } };
     })));
@@ -175,6 +175,7 @@ it('calculates product B after saving adjusted product A without changing A', as
       await values.nth(0).fill(String(Number(await values.nth(0).inputValue()) - 1));
       await values.nth(1).fill(String(Number(await values.nth(1).inputValue()) + 1));
       await a.row.locator('[name="allocationReason"]').fill('Synthetic adjusted fixture');
+      expect(await f.store.readOnlyTransaction(tx => tx.list('production-allocation-run'))).toEqual([]);
       const saving = posted('allocation-run-save');
       await a.row.getByRole('button', { name: 'Save balanced allocation' }).click();
       const response = await saving;
@@ -182,6 +183,11 @@ it('calculates product B after saving adjusted product A without changing A', as
       saved = (await response.json()).run;
       await browserExpect(page.locator('#notice')).toContainText('Balanced product allocation saved');
       const b = await open(second[0]); two = b.out;
+      const packTable = b.row.locator(`[data-allocation-operation="${packaging}"] table`);
+      await browserExpect(packTable.locator('th')).toHaveText(['Mfg. Associate','Eligible hours','Gate Passes','Sim Gate Passes','Prior Manager Allocation','Manager allocation']);
+      const mixedRow = packTable.locator('tbody tr').filter({has: page.locator('[data-operator="person-3"]')});
+      await browserExpect(mixedRow.locator('td').nth(2)).toHaveText('275');
+      await browserExpect(mixedRow.locator('td').nth(3)).toHaveText('99');
       if (socket) console.info('FGI Chromium click-to-enabled ms:', browserTimes.map(n => +n.toFixed(1)));
     } else {
       one = await parse(await f.post('allocation-calculate', { ...range, family: first[0], profileOverrides: profiles }));
@@ -195,11 +201,14 @@ it('calculates product B after saving adjusted product A without changing A', as
     // Captured on origin/main with the same fixture, before batching source reads.
     expect(one.fingerprint).toBe('6e014dcf29337a26ec9b9c05d0511bd21fdee4a04f8a4345acacd14327237826');
     expect([one.fgi, two.fgi]).toEqual([first[1], second[1]]);
-    expect(new Set(two.sourceRevisions.flatMap((v: any) => v.sources.map((s: any) => s.operator))).size).toBe(30);
+    expect(new Set(two.sourceRevisions.flatMap((v: any) => v.sources.map((s: any) => s.operator))).size).toBe(29);
     const pack = two.operations.at(-1);
     expect(pack.associates.some((a: any) => a.operator === 'person-1')).toBe(false);
-    expect(pack.associates.find((a: any) => a.operator === 'person-2')).toMatchObject({ gatePasses: 0, partialGatePasses: true });
-    expect(pack.associates.find((a: any) => a.operator === 'person-3')).toMatchObject({ gatePasses: 275, partialGatePasses: true });
+    expect(pack.associates.find((a: any) => a.operator === 'person-2')).toMatchObject({ gatePasses: 0, partialGatePasses: false, simGatePasses: null });
+    expect(pack.associates.find((a: any) => a.operator === 'person-3')).toMatchObject({ gatePasses: 275, partialGatePasses: false, simGatePasses: 99 });
+    const simulated = two.sourceRevisions.at(-1).sources.filter((s: any) => s.simGatePasses !== undefined);
+    expect(simulated).toHaveLength(11);
+    expect(simulated.every((s: any) => s.operator === 'person-3' && s.minutes === 20 && s.reportedMoves === null)).toBe(true);
     expect(pack.associates.some((a: any) => a.gatePasses === null && a.partialGatePasses)).toBe(true);
     expect(two).toMatchObject({ revision: 0, savedFingerprint: null, stale: false });
     expect(await f.store.readOnlyTransaction(tx => tx.list('production-allocation-run'))).toEqual([saved]);

@@ -158,6 +158,36 @@ describe('lag-adjusted seven-day allocation runs',()=>{
   expect(result.operations[0].associates).toEqual([]);
   await expect(productionAllocations(tx,manager,'production-allocation-run-save',{...range,family:'Sleeves',revision:0,fingerprint:result.fingerprint,profileOverrides:result.appliedProfile,adjustmentReason:'Should not save without eligible time.',operations:result.operations.map((operation:any)=>({operation:operation.operation,target:operation.target,allocations:operation.associates.map((associate:any,index:number)=>({operator:associate.operator,allocated:index===0?operation.target:0}))}))})).rejects.toThrow('positive eligible production time');
  });
+ it('separates mixed Gate Passes and restores only eligible simulated labor without rewriting saved attribution',async()=>{
+  const tx=await setupBoard();await addSources(tx);
+  const input={...range,family:'Sleeves'},call=(action:string,args={})=>productionAllocations(tx,manager,`production-allocation-${action}`,{...input,...args});
+  const old=await call('calculate');
+  const operations=old.operations.map((op:any)=>({operation:op.operation,target:op.target,allocations:op.associates.map((row:any)=>({operator:row.operator,allocated:row.proposed}))}));
+  operations.at(-1).allocations[0].allocated=24;operations.at(-1).allocations[1].allocated=76;
+  const {run}=await call('run-save',{revision:0,fingerprint:old.fingerprint,operations,adjustmentReason:'Original reviewed allocation'});
+  const segment=(date:string,id:string,start:number,end:number|null,reportedMoves:number|null,extra:object={})=>({id,kind:'production',product:'Sleeves',stage:'Packaging',start:`${date}T${start}:00:00Z`,end:end===null?null:`${date}T${end}:00:00Z`,reportedMoves,...extra});
+  const date='2026-10-07',sim={countSource:'simulated'};
+  const add=async(operator:string,workDate:string,segments:object[])=>{const id=`${operator}-${workDate}`;await tx.put('production-shift',id,{id,revision:1,operator,username:operator,workDate,segments});};
+  const simulated=segment(date,'s',17,19,900,{...sim,extras:{interruptionMinutes:60}});
+  const mixed=[segment(date,'human',16,17,7),simulated,segment(date,'sim-blank',19,20,null,sim),segment(date,'zero-net',20,21,999,{extras:{interruptionMinutes:60}}),segment(date,'sim-zero-net',21,22,888,{...sim,extras:{interruptionMinutes:60}}),segment(date,'training',22,23,777,{...sim,kind:'training'}),segment(date,'open',23,null,666,sim)];
+  await add('a',date,mixed);
+  await add('c',date,[segment(date,'sim-only',16,17,0,sim)]);
+  const outside='2026-09-30';await add('a',outside,[segment(outside,'outside',16,17,555,sim)]);
+  const fresh=await call('calculate');
+  expect(fresh.operations.at(-1).associates.map((r:any)=>[r.operator,r.eligibleMinutes,r.gatePasses,r.simGatePasses,r.priorAllocated,r.proposed,r.partialGatePasses,r.partialSimGatePasses])).toEqual([
+   ['a',240,7,900,24,50,true,true],['b',180,0,null,76,38,false,false],['c',60,null,0,null,12,false,false],
+  ]);
+  expect(fresh).toMatchObject({stale:true,savedFingerprint:old.fingerprint,revision:1});
+  expect(fresh.sourceRevisions.at(-1).sources.find((s:any)=>s.sourceId.endsWith(':s'))).toMatchObject({reportedMoves:null,simGatePasses:900,minutes:60});
+  expect((await call('board')).products.find((r:any)=>r.family==='Sleeves').stale).toBe(true);
+  await expect(call('run-save',{revision:1,fingerprint:old.fingerprint,operations,adjustmentReason:'Stale attempt'})).rejects.toThrow('Source or FGI data changed');
+  simulated.reportedMoves=901;await add('a',date,mixed);
+  const countOnly=await call('calculate');
+  expect(countOnly.fingerprint).not.toBe(fresh.fingerprint);
+  expect(countOnly.operations.at(-1).associates.map((r:any)=>r.proposed)).toEqual([50,38,12]);
+  expect(await tx.list('production-allocation-run')).toEqual([run]);
+  expect((await tx.list('production-event')).map((e:any)=>e.action)).toEqual(['production allocation run saved']);
+ });
  it('excludes zero-net-minute associates when other associates have eligible time',async()=>{
   const tx=await setupBoard();await addSources(tx);const zero=await tx.get('production-shift','shift-a');zero.id='shift-c';zero.operator='c';zero.username='c';zero.segments=zero.segments.map((segment:any)=>({...segment,id:'c-'+segment.id,extras:{interruptionMinutes:60}}));await tx.put('production-shift','shift-c',zero);
   const preview=await productionAllocations(tx,manager,'production-allocation-calculate',{...range,family:'Sleeves'});
