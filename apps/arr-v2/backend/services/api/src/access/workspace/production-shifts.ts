@@ -47,13 +47,35 @@ export function extras(value:any,moves:number|null){
 }
 export function timeline(segments:ShiftSegment[],complete=false){check(segments.length>0&&segments.length<=250,'A shift needs between 1 and 250 segments.');const keys=new Set<string>();for(let i=0;i<segments.length;i++){const s=segments[i];check(!keys.has(s.id),'Duplicate segment.');keys.add(s.id);check(s.end===null?i===segments.length-1&&!complete:Date.parse(s.end)>=Date.parse(s.start),'Segment end must follow its start; only the last segment may remain open.');if(s.end&&s.extras?.interruptionMinutes!==undefined)check(s.extras.interruptionMinutes<=(Date.parse(s.end)-Date.parse(s.start))/60000,'Interruption minutes cannot exceed segment duration.');if(i)check(segments[i-1].end===s.start,'Segments must meet at a shared boundary. Correct the previous end and next start together; overlaps and gaps are not allowed.');}}
 export async function allocationSourcesForDates(tx:WorkspaceTx,from:string,to:string,family:string,operation:string){
- const rows:any[]=[],catalog=await tx.list<any>('production-product');const norm=(v:string)=>v.trim().toLowerCase();
- for(const r of await tx.list<ProductionShift>('production-shift'))if(r.workDate>=from&&r.workDate<=to)for(const s of r.segments){
-  // Simulated gates stay on the labeled shift timeline, not in allocation inputs.
-  if(s.countSource==='simulated')continue;
-  const product=catalog.find(p=>p.id===s.productId)||catalog.find(p=>norm(p.name)===norm(s.product)||p.aliases?.some((a:string)=>norm(a)===norm(s.product)));
-  if(s.kind==='production'&&s.end&&(product?.name===family||product?.id===family||(!product&&(s.productId||s.product)===family))&&s.stage===operation){const grossMinutes=(Date.parse(s.end)-Date.parse(s.start))/60000,downtimeMinutes=s.extras?.interruptionMinutes||0,minutes=Math.max(0,grossMinutes-downtimeMinutes);rows.push({sourceId:`${r.id}:${s.id}`,sourceRevision:r.revision,sourceDate:r.workDate,sourceStart:s.start,operator:r.operator,username:r.username,minutes,grossMinutes,downtimeMinutes,reportedMoves:s.reportedMoves});}
- }rows.sort((a,b)=>a.sourceDate.localeCompare(b.sourceDate)||a.sourceStart.localeCompare(b.sourceStart)||a.sourceId.localeCompare(b.sourceId));return rows.map(({sourceStart,...row})=>row);
+ const catalog=await tx.list<any>('production-product'),shifts=await tx.list<ProductionShift>('production-shift');
+ return collectAllocationSources(catalog,shifts,family,[{operation,from,to}]).get(operation)!;
+}
+type AllocationSourceWindow={operation:string;from:string;to:string};
+export async function allocationSourcesForWindows(tx:WorkspaceTx,family:string,windows:AllocationSourceWindow[]):Promise<ReturnType<typeof collectAllocationSources>>{
+ if(!windows.length)return new Map();
+ // Fetch the enclosing date window once; the collector still enforces each operation's window.
+ const from=windows.map(w=>w.from).sort()[0],to=windows.map(w=>w.to).sort().at(-1)!;
+ const catalog=await tx.list<any>('production-product'),shifts=await tx.productionShiftsForDates<ProductionShift>(from,to);
+ return collectAllocationSources(catalog,shifts,family,windows);
+}
+function collectAllocationSources(catalog:any[],shifts:ProductionShift[],family:string,windows:AllocationSourceWindow[]){
+ const byOperation=new Map(windows.map(w=>[w.operation,{...w,rows:[] as any[]}]));
+ const operationWindows=[...byOperation.values()];
+ const withinWindow=(date:string,window:AllocationSourceWindow)=>date>=window.from&&date<=window.to;
+ const norm=(v:string)=>v.trim().toLowerCase();
+ for(const r of shifts){
+  // The enclosing range can contain gaps; do not inspect segments on irrelevant dates.
+  if(!operationWindows.some(window=>withinWindow(r.workDate,window)))continue;
+  for(const s of r.segments){
+   const window=byOperation.get(s.stage);
+   if(!window||!withinWindow(r.workDate,window)||s.kind!=='production'||!s.end)continue;
+   // Simulated gates stay on the labeled shift timeline, not in allocation inputs.
+   if(s.countSource==='simulated')continue;
+   const product=catalog.find(p=>p.id===s.productId)||catalog.find(p=>norm(p.name)===norm(s.product)||p.aliases?.some((a:string)=>norm(a)===norm(s.product)));
+   if(product?.name===family||product?.id===family||(!product&&(s.productId||s.product)===family)){const grossMinutes=(Date.parse(s.end)-Date.parse(s.start))/60000,downtimeMinutes=s.extras?.interruptionMinutes||0,minutes=Math.max(0,grossMinutes-downtimeMinutes);window.rows.push({sourceId:`${r.id}:${s.id}`,sourceRevision:r.revision,sourceDate:r.workDate,sourceStart:s.start,operator:r.operator,username:r.username,minutes,grossMinutes,downtimeMinutes,reportedMoves:s.reportedMoves});}
+  }
+ }
+ return new Map([...byOperation].map(([operation,{rows}])=>[operation,rows.sort((a,b)=>a.sourceDate.localeCompare(b.sourceDate)||a.sourceStart.localeCompare(b.sourceStart)||a.sourceId.localeCompare(b.sourceId)).map(({sourceStart,...row})=>row)]));
 }
 export async function allocationSources(tx:WorkspaceTx,date:string,family:string,operation:string){
  return allocationSourcesForDates(tx,date,date,family,operation);

@@ -23,7 +23,7 @@ describe('demo allocation arithmetic',()=>{
   expect(targets.at(-2)!.target).toBe(115);
  });
 });
-class Tx {docs=new Map<string,any>();async get(kind:string,key:string){return structuredClone(this.docs.get(kind+':'+key));}async put(kind:string,key:string,value:any){this.docs.set(kind+':'+key,structuredClone(value));}async list(kind:string){return [...this.docs].filter(([k])=>k.startsWith(kind+':')).map(([,v])=>structuredClone(v));}}
+class Tx {docs=new Map<string,any>();async get(kind:string,key:string){return structuredClone(this.docs.get(kind+':'+key));}async put(kind:string,key:string,value:any){this.docs.set(kind+':'+key,structuredClone(value));}async list(kind:string){return [...this.docs].filter(([k])=>k.startsWith(kind+':')).map(([,v])=>structuredClone(v));}async productionShiftsForDates(from:string,to:string){return (await this.list('production-shift')).filter(r=>r.workDate>=from&&r.workDate<=to);}}
 const manager:any={id:'mgr',username:'mgr',role:'manager',active:true,forms:['arr']};
 describe('FGI storage and permissions',()=>{
  it('requires operational Manager role for Owner mutations',async()=>{const tx:any=new Tx(),owner={...manager,id:'owner',role:'owner'};await expect(productionAllocations(tx,owner,'production-fgi-presets',{total:1400})).rejects.toThrow();await tx.put('production-permission','owner',{operationalManager:true});expect((await productionAllocations(tx,owner,'production-fgi-presets',{total:1400})).total).toBe(1400);});

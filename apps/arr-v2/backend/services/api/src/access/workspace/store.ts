@@ -72,6 +72,15 @@ export class WorkspaceTx {
     );
     return r.rows.map((r) => r.data);
   }
+  async productionShiftsForDates<T>(from: string, to: string): Promise<T[]> {
+    const { rows } = await this.db.query<{ data: T }>(
+      `SELECT data FROM tschutes_v2_documents
+       WHERE kind='production-shift' AND data->>'workDate' BETWEEN $1 AND $2
+       ORDER BY created_at DESC`,
+      [from, to],
+    );
+    return rows.map(row => row.data);
+  }
   async productionShiftPresence(from: string, to: string, teams: string[], hideClosed: boolean) {
     const r = await this.db.query(
       `SELECT jsonb_build_object(

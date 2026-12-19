@@ -1,7 +1,7 @@
 import {describe,it,expect,beforeEach,vi} from 'vitest';
 import {settingsRoutes} from '../workspace/production-settings.js';
 import {initialDefinition} from '../workspace/production-forms.js';
-import {shiftRoutes,allocationSources,allocationSourcesForDates,shiftWorkDate} from '../workspace/production-shifts.js';
+import {shiftRoutes,allocationSources,allocationSourcesForDates,allocationSourcesForWindows,shiftWorkDate} from '../workspace/production-shifts.js';
 import type {WorkspaceTx} from '../workspace/store.js';
 import type {User} from '../workspace/model.js';
 // Clone-on-read models transaction isolation: rejected actions never mutate persisted state.
@@ -196,6 +196,32 @@ describe('continuous production shifts',()=>{
   await tx.put('production-shift','open-outside',{...second,id:'open-outside',workDate:'2026-10-03',segments:[{...second.segments[0],id:'open',end:null,reportedMoves:99}]});
   const rows=await allocationSourcesForDates(tx as any,'2026-10-01','2026-10-02','Sleeves','Cleaning / Decontamination');
   expect(rows.map(r=>[r.sourceDate,r.reportedMoves,r.minutes])).toEqual([['2026-10-01',null,60],['2026-10-02',0,60]]);
+ });
+
+ it('collects only the requested legacy labor dates when older history has no segments',async()=>{
+  const opened=await start();
+  const {shift}=await action(opened,'end',{actualTime:at(9),reportedMoves:0});
+  await tx.put('production-shift','legacy-history',{id:'legacy-history',workDate:'2026-09-30'});
+  const rows=await allocationSourcesForDates(tx as unknown as WorkspaceTx,shift.workDate,shift.workDate,'Sleeves',assigned.stage);
+  expect(rows.map(r=>[r.sourceId,r.minutes,r.reportedMoves])).toEqual([[`${shift.id}:${shift.segments[0].id}`,60,0]]);
+ });
+
+ it('skips rows with no segments in the gap between batched labor windows and keeps each operation scoped',async()=>{
+  const firstDate='2026-10-01',secondDate='2026-10-03',secondStage='Packaging';
+  const segment=(stage:string,workDate:string)=>({id:stage,kind:'production',stage,product:'Sleeves',start:`${workDate}T08:00:00Z`,end:`${workDate}T09:00:00Z`,reportedMoves:0});
+  for(const [id,workDate] of [['first',firstDate],['second',secondDate]]){
+   await tx.put('production-shift',id,{id,workDate,segments:[segment(assigned.stage,workDate),segment(secondStage,workDate)]});
+  }
+  await tx.put('production-shift','gap',{id:'gap',workDate:'2026-10-02'});
+  const bounded=Object.assign(tx,{async productionShiftsForDates(from:string,to:string){
+   return (await tx.list('production-shift')).filter(r=>r.workDate>=from&&r.workDate<=to);
+  }});
+  const rows=await allocationSourcesForWindows(bounded as unknown as WorkspaceTx,'Sleeves',[
+   {operation:assigned.stage,from:firstDate,to:firstDate},{operation:secondStage,from:secondDate,to:secondDate},
+  ]);
+  expect([...rows].map(([stage,sources])=>[stage,sources.map(r=>[r.sourceId,r.minutes])])).toEqual([
+   [assigned.stage,[[`first:${assigned.stage}`,60]]],[secondStage,[[`second:${secondStage}`,60]]],
+  ]);
  });
 
  it('validates corrections against historical questions across phases and permits clearing optional answers',async()=>{let s=await start({data:{mood:7,note:'Temporary note'}});s=(await action(s,'correct',{segments:s.segments,data:{mood:8,note:''},reason:'Correct initial response'})).shift;expect(s.data.mood).toBe(8);expect(s.data.note).toBeUndefined();await expect(action(s,'correct',{segments:s.segments,data:{mood:99},reason:'Invalid scale'})).rejects.toThrow('Invalid');s=(await action(s,'share',{leadId:'lead'},manager)).shift;await expect(action(s,'correct',{segments:s.segments,data:{recognition:'Injected'},reason:'Try'},lead)).rejects.toThrow('permission');});
