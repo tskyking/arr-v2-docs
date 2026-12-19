@@ -2,7 +2,7 @@
 import {check,id,now,sha256,text,type User} from './model.js';
 import {validDate,workToday,dayOffset,productionConfig} from './production-model.js';
 import type {WorkspaceTx} from './store.js';
-import {allocationSources,allocationSourcesForDates} from './production-shifts.js';
+import {allocationSources,allocationSourcesForDates,allocationSourcesForWindows} from './production-shifts.js';
 export type ProductOperationProfile={operation:string;lagDays:number;localScrapRateBps:number};
 export const DEFAULT_ALLOCATION_PROFILE:ProductOperationProfile[]=productionConfig.stages.map((operation,i)=>({operation,lagDays:[5,4,3,2,2,1,0][i],localScrapRateBps:[2000,500,400,300,300,200,0][i]}));
 export function calculateOperationTargets(fgi:number,profile:ProductOperationProfile[]){
@@ -90,7 +90,9 @@ async function currentRunPreview(tx:WorkspaceTx,from:string,to:string,familyInpu
  let fgi=0;for(const record of fgiRecords)for(const row of record.rows||[])if(row.family===family)fgi+=row.quantity;check(Number.isSafeInteger(fgi)&&fgi>=0,'Invalid aggregate FGI.');check(fgiRecords.some(r=>r.rows?.some((v:any)=>v.family===family)),'No FGI exists for this product in the selected range.');
  const fgiRevisions=fgiRecords.map(r=>({workDate:r.workDate,revision:r.revision}));
  const targets=calculateOperationTargets(fgi,profile),operations=[] as any[],sourceFingerprint=[] as any[];
- for(const target of targets){const sourceWindow={from:dayOffset(from,-target.lagDays),to:dayOffset(to,-target.lagDays)};const sources=await allocationSourcesForDates(tx,sourceWindow.from,sourceWindow.to,family,target.operation);sourceFingerprint.push({operation:target.operation,sourceWindow,sources:sources.map((s:any)=>({sourceId:s.sourceId,sourceRevision:s.sourceRevision,sourceDate:s.sourceDate,operator:s.operator,username:s.username,minutes:s.minutes,grossMinutes:s.grossMinutes,downtimeMinutes:s.downtimeMinutes,reportedMoves:s.reportedMoves}))});
+ const windows=targets.map(target=>({operation:target.operation,from:dayOffset(from,-target.lagDays),to:dayOffset(to,-target.lagDays)}));
+ const sourcesByOperation=await allocationSourcesForWindows(tx,family,windows);
+ for(const [i,target] of targets.entries()){const {from,to}=windows[i],sourceWindow={from,to};const sources=sourcesByOperation.get(target.operation)!;sourceFingerprint.push({operation:target.operation,sourceWindow,sources:sources.map((s:any)=>({sourceId:s.sourceId,sourceRevision:s.sourceRevision,sourceDate:s.sourceDate,operator:s.operator,username:s.username,minutes:s.minutes,grossMinutes:s.grossMinutes,downtimeMinutes:s.downtimeMinutes,reportedMoves:s.reportedMoves}))});
   const byAssociate=new Map<string,any>();for(const s of sources){const row=byAssociate.get(s.operator)||{operator:s.operator,username:s.username,minutes:0,gatePasses:null,partialGatePasses:false};row.minutes+=s.minutes;if(s.reportedMoves===null||s.reportedMoves===undefined)row.partialGatePasses=true;else row.gatePasses=(row.gatePasses??0)+s.reportedMoves;byAssociate.set(s.operator,row);}
   const associates=[...byAssociate.values()].filter(v=>v.minutes>0).sort((a,b)=>a.operator.localeCompare(b.operator)),canAllocate=associates.length>0;const proposed=canAllocate?distribute(target.target,associates.map(v=>v.minutes)):[],priorAllocations=structuredClone(prior?.operations?.find((v:any)=>v.operation===target.operation)?.allocations||[]),priorByAssociate=new Map(priorAllocations.map((v:any)=>[v.operator,v.allocated]));associates.forEach((v,i)=>{v.hours=v.minutes/60;v.eligibleMinutes=v.minutes;v.eligibleHours=v.hours;v.priorAllocated=priorByAssociate.get(v.operator)??null;v.proposed=proposed[i];});
   operations.push({...target,sourceWindow,associates,priorAllocations,canAllocate});

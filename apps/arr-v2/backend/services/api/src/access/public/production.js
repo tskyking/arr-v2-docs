@@ -36,8 +36,8 @@ let saveFlashTimer=null;
 function showSaveFlash(message){const flash=$('#save-flash');if(!flash)return false;const text=String(message).replace(/\.$/,'');$('.save-flash-top',flash).textContent=text;$('.save-flash-bottom',flash).textContent=text;clearTimeout(saveFlashTimer);flash.hidden=false;saveFlashTimer=setTimeout(()=>{flash.hidden=true;},1400);return true;}
 function notify(message,error=false,scroll=true){if(!error&&message==='Saved.'&&showSaveFlash(message))return;const n=$("#notice");n.textContent=message;n.className=error?"error":"";n.hidden=false;if(scroll)n.scrollIntoView({block:"nearest",behavior:"smooth"});}
 function clearNotice(){const n=$("#notice"),flash=$('#save-flash');if(n)n.hidden=true;if(flash)flash.hidden=true;clearTimeout(saveFlashTimer);}
-async function api(route,input={},legacy=false,keepalive=false){const body=JSON.stringify(input);const r=await fetch("v2/"+(legacy?"":"production-")+route,{method:"POST",headers:{"Content-Type":"application/json","X-ARR-Request":"1"},body,keepalive});const result=await r.json();if(!r.ok)throw Object.assign(new Error(result.error||"Could not complete that action."),{status:r.status});return result;}
-async function run(fn,scope='workspace'){if(S.busy)return;S.busy=scope;try{if(scope==='workspace')syncBreakWorkspaceBusy();clearNotice();await fn();}catch(e){notify(e.message||"Something went wrong. Please try again.",true);}finally{S.busy=false;if(scope==='workspace')syncBreakWorkspaceBusy();}}
+async function api(route,input={},legacy=false,keepalive=false,signal){const body=JSON.stringify(input);const r=await fetch("v2/"+(legacy?"":"production-")+route,{method:"POST",headers:{"Content-Type":"application/json","X-ARR-Request":"1"},body,keepalive,signal});const result=await r.json();if(!r.ok)throw Object.assign(new Error(result.error||"Could not complete that action."),{status:r.status});return result;}
+async function run(fn,scope='workspace',allocationPending=''){if(S.busy)return;S.busy=scope;S.allocationPending=allocationPending;try{syncAllocationBusy();if(scope==='workspace')syncBreakWorkspaceBusy();clearNotice();await fn();}catch(e){notify(e.message||"Something went wrong. Please try again.",true);}finally{S.busy=false;S.allocationPending='';syncAllocationBusy();if(scope==='workspace')syncBreakWorkspaceBusy();}}
 function bind(id,fn,root=document){const el=$(id,root);if(el)el.onclick=()=>run(fn);}
 function opts(items,value){return items.map(i=>{const v=typeof i==="string"?i:(i.id??i.value??i.name);const n=typeof i==="string"?i:(i.label??i.name??i.title??i.id);return `<option value="${esc(v)}" ${String(v)===String(value)?"selected":""}>${esc(n)}</option>`;}).join("");}
 function configList(key,fallback){const v=S.catalog?.config?.[key];return Array.isArray(v)&&v.length?v:fallback;}
@@ -436,23 +436,175 @@ const legacyFgiPage=fgiPage;
 function allocationProductSummary(product,index){return `<div class="allocation-product-summary"><strong>${esc(product.family)}</strong>${product.stale?'<span class="pill stale">Needs refresh</span>':''}<button type="button" data-expand-allocation="${index}">Allocate</button><span><small>Assumed FGI</small><b>${Number(product.fgi).toLocaleString()}</b></span><span><small>Operations allocated</small><b>${esc(product.allocatedOperations)} / ${esc(product.totalOperations)}</b></span><span><small>Remaining operations</small><b>${esc(product.remainingOperations)}</b></span></div>`;}
 function allocationProductRow(product,index){return `<article class="allocation-product-row" data-allocation-product="${index}">${allocationProductSummary(product,index)}<div class="allocation-product-detail" data-allocation-detail="${index}" hidden></div></article>`;}
 function allocationDirty(){return X.allocationDirty??=new Set();}
-function markAllocationDirty(family){allocationDirty().add(family);X.dirty=true;}
+function markAllocationDirty(family){allocationDirty().add(family);X.allocationDraftGeneration=(X.allocationDraftGeneration??0)+1;X.dirty=true;}
 function clearAllocationDirty(family){allocationDirty().delete(family);X.dirty=X.fgiDirty===true||X.fgiRateDirty===true||allocationDirty().size>0;}
-function allocationProfileOverrides(root){return $$('[data-allocation-operation]',root).map(card=>({operation:card.dataset.allocationOperation,lagDays:Number($('[data-lag-days]',card).value),localScrapRateBps:Math.round(Number($('[data-scrap-rate]',card).value)*100)}));}
-function allocationAssociateRows(operation,calculated){return operation.associates.length?operation.associates.map(a=>`<tr><td>${esc(associateLabelById(a.operator||a.username))}</td><td>${Number(a.hours).toFixed(2)}</td><td>${a.gatePasses==null?'Not counted':Number(a.gatePasses).toLocaleString()+(a.partialGatePasses?' (partial)':'')}</td><td>${a.priorAllocated==null?'—':Number(a.priorAllocated).toLocaleString()}</td><td><input data-allocation-input data-operator="${esc(a.operator)}" aria-label="${esc(associateLabelById(a.operator||a.username))} Manager allocation" type="number" min="0" step="1" value="${calculated&&operation.canAllocate?esc(a.proposed??''):''}" ${calculated&&operation.canAllocate?'':'disabled'}></td></tr>`).join(''):`<tr><td colspan="5">No completed production hours were found in this lag-adjusted operation window.</td></tr>`;}
+function allocationProfileOverrides(root){
+ return $$('[data-allocation-operation]',root).map(card=>{
+  const operation=card.dataset.allocationOperation,lag=$('[data-lag-days]',card),scrap=$('[data-scrap-rate]',card);
+  if(!Number.isFinite(lag.valueAsNumber)||!lag.validity.valid)throw Error(`${operation}: enter whole lag days from 0 to 365.`);
+  if(!Number.isFinite(scrap.valueAsNumber)||!scrap.validity.valid)throw Error(`${operation}: enter a step scrap percentage from 0 to 99.99 with at most two decimal places.`);
+  return{operation,lagDays:lag.valueAsNumber,localScrapRateBps:Math.round(scrap.valueAsNumber*100)};
+ });
+}
+function allocationAssociateRows(operation,calculated){return operation.associates.length?operation.associates.map(a=>`<tr><td>${esc(associateLabelById(a.operator||a.username))}</td><td>${Number(a.hours).toFixed(2)}</td><td>${a.gatePasses==null?'Not counted':Number(a.gatePasses).toLocaleString()+(a.partialGatePasses?' (partial)':'')}</td><td>${a.priorAllocated==null?'—':Number(a.priorAllocated).toLocaleString()}</td><td><input data-allocation-input data-operator="${esc(a.operator)}" aria-label="${esc(associateLabelById(a.operator||a.username))} Manager allocation" type="number" min="0" step="1" value="${calculated&&operation.canAllocate?esc(a.priorAllocated??a.proposed??''):''}" ${calculated&&operation.canAllocate?'':'disabled'}></td></tr>`).join(''):`<tr><td colspan="5">No completed production hours were found in this lag-adjusted operation window.</td></tr>`;}
 function allocationOperationsForDisplay(operations){return operations.map((operation,originalIndex)=>({operation,originalIndex})).reverse();}
 function allocationOperationCard(operation,index,calculated){return `<section class="allocation-operation-card" data-allocation-operation="${esc(operation.operation)}" data-operation-index="${index}" data-operation-target="${esc(operation.target)}"><div class="allocation-operation-heading"><div><p class="eyebrow">Operation ${index+1}</p><h3>${esc(operation.operation)}</h3><p class="muted">Labor window ${esc(operation.sourceWindow.from)} through ${esc(operation.sourceWindow.to)} · adjusted target ${Number(operation.target).toLocaleString()} units</p></div><div class="allocation-assumptions"><label>Lag days<input data-lag-days type="number" min="0" max="365" step="1" value="${esc(operation.lagDays)}"></label><label>Step scrap %<input data-scrap-rate type="number" min="0" max="99.99" step=".01" value="${esc((operation.localScrapRateBps/100).toFixed(2))}"></label></div></div><div class="table-scroll"><table class="data-table"><thead><tr><th>Mfg. Associate</th><th>Eligible hours</th><th>Gate Passes</th><th>Prior manager allocation</th><th>Manager allocation</th></tr></thead><tbody>${allocationAssociateRows(operation,calculated)}</tbody></table></div><p class="allocation-balance" data-allocation-remaining>Target ${Number(operation.target).toLocaleString()} · ${calculated?'Remaining '+Number(operation.target).toLocaleString():'Calculate to populate allocations'}</p></section>`;}
 function revealAllocationOperations(root){const cards=$$('.allocation-operation-card',root),reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;cards.forEach((card,i)=>setTimeout(()=>card.classList.add('revealed'),reduced?0:i*180));}
-function recountAllocationBalance(root){let balanced=true;for(const card of $$('[data-allocation-operation]',root)){const target=Number(card.dataset.operationTarget),inputs=$$('[data-allocation-input]',card),complete=inputs.every(i=>i.value!==''),sum=inputs.reduce((n,i)=>n+Number(i.value||0),0),remaining=target-sum,status=$('[data-allocation-remaining]',card);status.textContent=`Target ${target.toLocaleString()} · Allocated ${sum.toLocaleString()} · Remaining ${remaining.toLocaleString()}`;status.classList.toggle('unbalanced',!complete||remaining!==0);if(!complete||remaining!==0)balanced=false;}const save=$('[data-save-allocation-run]',root),reason=$('[name=allocationReason]',root),ready=balanced&&!!reason?.value.trim()&&root.dataset.needsRecalculation!=='true';if(save)save.disabled=!ready;return ready;}
-function bindAllocationDetail(root,family,calculated){root.dataset.needsRecalculation=calculated?'false':'true';$$('[data-lag-days],[data-scrap-rate]',root).forEach(input=>input.oninput=()=>{root.dataset.needsRecalculation='true';const save=$('[data-save-allocation-run]',root);if(save)save.disabled=true;const note=$('[data-recalculate-note]',root);if(note)note.hidden=false;markAllocationDirty(family);});$$('[data-allocation-input]',root).forEach(input=>input.oninput=()=>{markAllocationDirty(family);recountAllocationBalance(root);});const reason=$('[name=allocationReason]',root);if(reason)reason.oninput=()=>{markAllocationDirty(family);recountAllocationBalance(root);};const calculate=$('[data-calculate-allocation]',root);if(calculate)calculate.onclick=()=>run(()=>calculateAllocationProduct(family));if(calculated)recountAllocationBalance(root);}
-function paintAllocationDetail(family,run,{calculated=false,animate=false,reason=''}={}){const index=X.allocationBoard.products.findIndex(p=>p.family===family),root=$(`[data-allocation-detail="${index}"]`);root.hidden=false;root.innerHTML=`<div class="allocation-run-summary"><p><strong>${esc(run.from)} through ${esc(run.to)}</strong> · ${Number(run.fgi).toLocaleString()} authoritative demo FGI</p><p class="muted">Representative lag-adjusted allocation. Step scrap rates compound backward; allocations at separate operations are not additional FGI.</p>${run.stale?'<p class="notice-line">Source or FGI data changed since the saved revision. Recalculate and review before saving.</p>':''}</div><div class="allocation-operation-list">${allocationOperationsForDisplay(run.operations).map(({operation,originalIndex})=>allocationOperationCard(operation,originalIndex,calculated)).join('')}</div><p class="notice-line" data-recalculate-note ${calculated?'hidden':''}>Review lag and scrap assumptions, then calculate proposed allocations.</p><label class="field">Allocation basis / adjustment reason<textarea name="allocationReason" maxlength="2000" placeholder="Explain the allocation basis and any Manager adjustments.">${esc(reason)}</textarea></label><div class="allocation-stage-actions"><button type="button" data-calculate-allocation>Calculate proposed allocations</button><button type="button" class="primary" data-save-allocation-run ${calculated?'':'disabled'}>Save balanced allocation</button></div>`;X.allocationRuns??={};X.allocationRuns[family]=run;bindAllocationDetail(root,family,calculated);const save=$('[data-save-allocation-run]',root);if(save)save.onclick=()=>runBusySaveAllocation(family);if(animate)revealAllocationOperations(root);else $$('.allocation-operation-card',root).forEach(card=>card.classList.add('revealed'));}
+function syncAllocationActions(root){
+ const calculate=$('[data-calculate-allocation]',root),save=$('[data-save-allocation-run]',root),status=$('[data-allocation-status]',root);
+ if(!calculate||!save||!status)return;
+ calculate.disabled=!!S.busy;
+ save.disabled=!!S.busy||root.dataset.allocationBlocked==='true'||root.dataset.allocationReady!=='true';
+ const message=S.busy?(S.allocationPending||'Another workspace action is in progress.'):(root.dataset.allocationMessage||'');
+ if(status.textContent!==message)status.textContent=message;
+}
+function syncAllocationBusy(){$$('#allocation-board [data-allocation-detail]').forEach(syncAllocationActions);}
+function recountAllocationBalance(root){
+ let balanced=true;
+ for(const card of $$('[data-allocation-operation]',root)){
+  const target=Number(card.dataset.operationTarget),inputs=$$('[data-allocation-input]',card),complete=inputs.length>0&&inputs.every(i=>i.value!==''&&i.validity.valid),sum=inputs.reduce((n,i)=>n+Number(i.value||0),0),remaining=target-sum,status=$('[data-allocation-remaining]',card);
+  status.textContent=`Target ${target.toLocaleString()} · Allocated ${sum.toLocaleString()} · Remaining ${remaining.toLocaleString()}`;
+  status.classList.toggle('unbalanced',!complete||remaining!==0);
+  if(!complete||remaining!==0)balanced=false;
+ }
+ const reason=$('[name=allocationReason]',root),ready=balanced&&!!reason?.value.trim()&&root.dataset.needsRecalculation!=='true';
+ root.dataset.allocationReady=String(ready);syncAllocationActions(root);return ready;
+}
+function bindAllocationDetail(root,family,calculated){
+ root.dataset.allocationReady='false';root.dataset.needsRecalculation=calculated?'false':'true';
+ $$('[data-lag-days],[data-scrap-rate]',root).forEach(input=>input.oninput=()=>{
+  root.dataset.needsRecalculation='true';root.dataset.allocationReady='false';syncAllocationActions(root);
+  const note=$('[data-recalculate-note]',root);if(note)note.hidden=false;
+  markAllocationDirty(family);
+ });
+ $$('[data-allocation-input]',root).forEach(input=>input.oninput=()=>{
+  input.dataset.allocationEdited='true';markAllocationDirty(family);recountAllocationBalance(root);
+ });
+ const reason=$('[name=allocationReason]',root);if(reason)reason.oninput=()=>{markAllocationDirty(family);recountAllocationBalance(root);};
+ const calculate=$('[data-calculate-allocation]',root);
+ if(calculate)calculate.onclick=()=>run(()=>calculateAllocationProduct(family),'workspace',`Calculating allocations for ${family}…`);
+ if(calculated)recountAllocationBalance(root);else syncAllocationActions(root);
+}
+function paintAllocationDetail(family,run,{calculated=false,animate=false,reason=''}={}){const index=X.allocationBoard.products.findIndex(p=>p.family===family),root=$(`[data-allocation-detail="${index}"]`);root.hidden=false;root.innerHTML=`<div class="allocation-run-summary"><p><strong>${esc(run.from)} through ${esc(run.to)}</strong> · ${Number(run.fgi).toLocaleString()} authoritative demo FGI</p><p class="muted">Representative lag-adjusted allocation. Step scrap rates compound backward; allocations at separate operations are not additional FGI.</p>${run.stale?'<p class="notice-line">Source or FGI data changed since the saved revision. Recalculate and review before saving.</p>':''}</div><div class="allocation-operation-list">${allocationOperationsForDisplay(run.operations).map(({operation,originalIndex})=>allocationOperationCard(operation,originalIndex,calculated)).join('')}</div><p class="notice-line" data-recalculate-note ${calculated?'hidden':''}>Review lag and scrap assumptions, then calculate proposed allocations.</p><label class="field">Allocation basis / adjustment reason<textarea name="allocationReason" maxlength="2000" placeholder="Explain the allocation basis and any Manager adjustments.">${esc(reason)}</textarea></label><div class="allocation-stage-actions"><button type="button" data-calculate-allocation>Calculate proposed allocations</button><button type="button" class="primary" data-save-allocation-run ${calculated?'':'disabled'}>Save balanced allocation</button></div><span class="muted" role="status" data-allocation-status></span>`;X.allocationRuns??={};X.allocationRuns[family]=run;bindAllocationDetail(root,family,calculated);const save=$('[data-save-allocation-run]',root);if(save)save.onclick=()=>runBusySaveAllocation(family);if(animate)revealAllocationOperations(root);else $$('.allocation-operation-card',root).forEach(card=>card.classList.add('revealed'));}
 async function expandAllocationProduct(index){const product=X.allocationBoard.products[index],detail=$(`[data-allocation-detail="${index}"]`),button=$(`[data-expand-allocation="${index}"]`);if(!detail.hidden&&detail.innerHTML){detail.hidden=true;button.textContent='Allocate';return;}if(detail.hidden&&detail.innerHTML){detail.hidden=false;button.textContent='Collapse';return;}const preview=await api('allocation-expand',{from:X.allocationBoard.from,to:X.allocationBoard.to,family:product.family});button.textContent='Collapse';paintAllocationDetail(product.family,preview,{calculated:false,animate:true});}
-async function calculateAllocationProduct(family){const index=X.allocationBoard.products.findIndex(p=>p.family===family),root=$(`[data-allocation-detail="${index}"]`),profileOverrides=allocationProfileOverrides(root),reason=$('[name=allocationReason]',root)?.value||'',preview=await api('allocation-calculate',{from:X.allocationBoard.from,to:X.allocationBoard.to,family,profileOverrides});paintAllocationDetail(family,preview,{calculated:true,reason});markAllocationDirty(family);X.allocationProfiles??={};X.allocationProfiles[family]=profileOverrides;}
+const ALLOCATION_CALCULATE_TIMEOUT_MS=30000;
+async function requestAllocationCalculation(input){
+ const controller=new AbortController();let timer;
+ try{
+  // api() resolves only after JSON parsing; the deadline includes the response body.
+  const deadline=new Promise((_,reject)=>{timer=setTimeout(()=>{
+   reject(new Error('Calculation timed out. Select Calculate to try again.'));
+   controller.abort();
+  },ALLOCATION_CALCULATE_TIMEOUT_MS);});
+  const request=api('allocation-calculate',input,false,false,controller.signal).catch(error=>{
+   const detail=error.status?`${error.message} `:'';
+   throw new Error(`${detail}Could not calculate allocations. Select Calculate to try again.`);
+  });
+  return await Promise.race([request,deadline]);
+ }finally{clearTimeout(timer);}
+}
+function validAllocationCalculation(preview,{family,from,to,profileOverrides}){
+ const whole=value=>Number.isSafeInteger(value)&&value>=0;
+ const windowDate=value=>typeof value==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(value);
+ if(!preview||preview.family!==family||preview.from!==from||preview.to!==to||!whole(preview.fgi)||!whole(preview.revision)||typeof preview.fingerprint!=='string'||!preview.fingerprint.trim()||!Array.isArray(preview.operations)||preview.operations.length!==STAGES.length||profileOverrides.length!==STAGES.length)return false;
+ const expected=new Map(profileOverrides.map(item=>[item.operation,item]));
+ // The form is displayed bottom-up; the API and Save both use process order.
+ return preview.operations.every((op,index)=>{
+  const stage=STAGES[index],profile=expected.get(stage);
+  if(op?.operation!==stage||!profile||profile.lagDays!==op.lagDays||profile.localScrapRateBps!==op.localScrapRateBps||!whole(op.target)||!windowDate(op.sourceWindow?.from)||!windowDate(op.sourceWindow?.to)||op.sourceWindow.from>op.sourceWindow.to||!Array.isArray(op.associates)||op.canAllocate!==(op.associates.length>0))return false;
+  if(op.priorAllocations!=null&&(!Array.isArray(op.priorAllocations)||!op.priorAllocations.every(row=>row&&typeof row.operator==='string'&&row.operator&&whole(row.allocated))))return false;
+
+  const operators=new Set();
+  return op.associates.every(row=>{
+   if(!row||typeof row.operator!=='string'||!row.operator||operators.has(row.operator)||!Number.isFinite(row.hours)||row.hours<=0||!whole(row.proposed)||(row.priorAllocated!=null&&!whole(row.priorAllocated)))return false;
+   operators.add(row.operator);return true;
+  });
+ });
+}
+async function calculateAllocationProduct(family){
+ const board=X.allocationBoard,index=board.products.findIndex(p=>p.family===family),root=$(`[data-allocation-detail="${index}"]`);
+ const {from,to}=board;
+ const assumptionInputs=$$('[data-lag-days],[data-scrap-rate]',root),assumptions=assumptionInputs.map(field=>field.value);
+ const current=()=>root.isConnected&&X.allocationBoard===board&&board.products[index]?.family===family;
+ root.dataset.allocationMessage='';
+ try{
+  const profileOverrides=allocationProfileOverrides(root);
+  const input={from,to,family,profileOverrides},preview=await requestAllocationCalculation(input);
+  if(!current())return;
+  if(!validAllocationCalculation(preview,input))throw new Error('Calculation returned an invalid result. Select Calculate to try again.');
+  if(assumptionInputs.some((field,i)=>field.validity.badInput||field.value!==assumptions[i]))throw new Error('Lag or scrap assumptions changed. Select Calculate again to use your latest edits.');
+  const drafts=new Map(),eligible=new Map(preview.operations.map(op=>[op.operation,new Set(op.associates.map(row=>row.operator))]));
+  for(const card of $$('[data-allocation-operation]',root)){
+   const operation=card.dataset.allocationOperation;
+   for(const field of $$('[data-allocation-input]:enabled',card)){
+    if(field.validity.badInput)throw new Error('Finish editing the Manager allocation, then select Calculate again.');
+    if(field.dataset.allocationEdited!=='true')continue;
+    const operator=field.dataset.operator;
+    if(!eligible.get(operation)?.has(operator)){
+     root.dataset.allocationBlocked='true';
+     throw new Error('An edited associate is no longer eligible. Your draft was kept. Review it before discarding it via Apply range to use the new result.');
+    }
+    if(!drafts.has(operation))drafts.set(operation,new Map());
+    drafts.get(operation).set(operator,field.value);
+   }
+  }
+  const removedSaved=preview.operations.some(op=>op.priorAllocations?.some(row=>row.allocated>0&&!eligible.get(op.operation).has(row.operator)));
+  const reason=$('[name=allocationReason]',root).value;
+  root.dataset.allocationBlocked='false';
+  root.dataset.allocationReview=String(removedSaved);
+  if(removedSaved)root.dataset.allocationMessage='A previously attributed associate is no longer eligible. Review and rebalance the new allocation before saving.';
+  paintAllocationDetail(family,preview,{calculated:true,reason});
+  for(const card of $$('[data-allocation-operation]',root)){
+   const edited=drafts.get(card.dataset.allocationOperation);
+   if(edited)for(const field of $$('[data-allocation-input]',card))if(edited.has(field.dataset.operator)){
+    field.value=edited.get(field.dataset.operator);field.dataset.allocationEdited='true';
+   }
+  }
+  recountAllocationBalance(root);
+  markAllocationDirty(family);X.allocationProfiles??={};X.allocationProfiles[family]=profileOverrides;
+ }catch(error){if(current())root.dataset.allocationMessage=error.message;}
+}
 function refreshAllocationProductSummary(index){const product=X.allocationBoard.products[index],row=$(`[data-allocation-product="${index}"]`),summary=$('.allocation-product-summary',row);summary.outerHTML=allocationProductSummary(product,index);const button=$(`[data-expand-allocation="${index}"]`,row);button.textContent='Collapse';button.onclick=()=>run(()=>expandAllocationProduct(index));}
-async function runBusySaveAllocation(family){await run(async()=>{const index=X.allocationBoard.products.findIndex(p=>p.family===family),root=$(`[data-allocation-detail="${index}"]`),preview=X.allocationRuns[family];if(!recountAllocationBalance(root))throw Error('Balance every operation to its adjusted target before saving.');const operations=preview.operations.map((operation,i)=>{const card=$(`[data-operation-index="${i}"]`,root);return{operation:operation.operation,target:operation.target,allocations:$$('[data-allocation-input]',card).map(input=>({operator:input.dataset.operator,allocated:Number(input.value)}))};}),result=await api('allocation-run-save',{from:preview.from,to:preview.to,family,profileOverrides:allocationProfileOverrides(root),fingerprint:preview.fingerprint,revision:preview.revision,operations,adjustmentReason:$('[name=allocationReason]',root).value});preview.revision=result.run.revision;preview.fingerprint=result.run.fingerprint;const product=X.allocationBoard.products[index];product.allocatedOperations=result.run.operations.length;product.remainingOperations=Math.max(0,product.totalOperations-product.allocatedOperations);product.currentRunRevision=result.run.revision;product.stale=false;root.dataset.needsRecalculation='false';clearAllocationDirty(family);refreshAllocationProductSummary(index);notify('Balanced product allocation saved with lag, scrap-rate and Manager-adjustment audit details.');});}
+async function runBusySaveAllocation(family){
+ await run(async()=>{
+  const index=X.allocationBoard.products.findIndex(p=>p.family===family),root=$(`[data-allocation-detail="${index}"]`),preview=X.allocationRuns[family];
+  if(root.dataset.allocationBlocked==='true'||!recountAllocationBalance(root))throw Error('Balance every operation to its adjusted target before saving.');
+  if(root.dataset.allocationReview==='true'&&!confirm('A previously attributed associate is no longer eligible. Save this revised attribution?'))return;
+  const operations=preview.operations.map((operation,i)=>{
+   const card=$(`[data-operation-index="${i}"]`,root);
+   return{operation:operation.operation,target:operation.target,allocations:$$('[data-allocation-input]',card).map(input=>({operator:input.dataset.operator,allocated:Number(input.value)}))};
+  });
+  const payload={from:preview.from,to:preview.to,family,profileOverrides:allocationProfileOverrides(root),fingerprint:preview.fingerprint,revision:preview.revision,operations,adjustmentReason:$('[name=allocationReason]',root).value};
+  // Lock only the submitted draft. Other products remain editable while Save owns the workspace.
+  const fields=$$('input:enabled,textarea:enabled',root);
+  fields.forEach(field=>field.disabled=true);
+  try{
+   const result=await api('allocation-run-save',payload);
+   preview.revision=result.run.revision;preview.fingerprint=result.run.fingerprint;
+   const product=X.allocationBoard.products[index];
+   product.allocatedOperations=result.run.operations.length;product.remainingOperations=Math.max(0,product.totalOperations-product.allocatedOperations);
+   product.currentRunRevision=result.run.revision;product.stale=false;
+   root.dataset.needsRecalculation='false';root.dataset.allocationMessage='';root.dataset.allocationReview='false';
+   $$('[data-allocation-input]',root).forEach(field=>delete field.dataset.allocationEdited);
+   clearAllocationDirty(family);refreshAllocationProductSummary(index);
+   notify('Balanced product allocation saved with lag, scrap-rate and Manager-adjustment audit details.');
+  }finally{fields.forEach(field=>{if(field.isConnected)field.disabled=false;});}
+ },'workspace',`Saving allocation for ${family}…`);
+}
 function paintAllocationBoard(out){const root=$('#allocation-board');if(!root)return;X.allocationBoard=out;root.innerHTML=out.products.length?`<div class="allocation-product-list">${out.products.map(allocationProductRow).join('')}</div>`:'<div class="empty">No FGI exists in the selected range.</div>';$$('[data-expand-allocation]',root).forEach(button=>button.onclick=()=>run(()=>expandAllocationProduct(Number(button.dataset.expandAllocation))));}
 async function loadAllocationBoard(){const root=$('#allocation-board');if(!root)return;paintAllocationBoard(await api('allocation-board',{from:X.allocationFrom,to:X.allocationTo}));}
-fgiPage=async function(){await legacyFgiPage();X.allocationDirty=new Set();X.fgiDirty=false;X.fgiRateDirty=false;const fgiForm=$('#fgi-form');fgiForm?.addEventListener('input',event=>{if(event.target?.matches?.('[data-fgi-rate-input]'))return;X.fgiDirty=true;X.dirty=true;});const legacyForm=$('#allocation-form')?.closest('section'),legacySaved=$('#saved-allocations')?.closest('section');legacyForm?.remove();legacySaved?.remove();const today=datePacific();X.allocationTo??=today;X.allocationFrom??=priorDate(X.allocationTo,6);const daily=$('#fgi-form')?.closest('section');daily?.insertAdjacentHTML('afterend',`<section class="card allocation-board-card"><div class="actions spread"><div><h2>FGI allocation board</h2><p class="muted">Defaults to seven days. Products are ordered by highest FGI quantity. Expand first, calculate proposed hour-based allocations, review, then save.</p></div></div><form id="allocation-range" class="filters">${uiInput('from','FGI date from','date',X.allocationFrom,'required')}${uiInput('to','Through','date',X.allocationTo,'required')}<button>Apply range</button></form><div id="allocation-board"><div class="loading">Loading allocation board…</div></div><div id="saved-allocations" hidden></div></section>`);const range=$('#allocation-range');range.onsubmit=e=>{e.preventDefault();run(async()=>{if(allocationDirty().size&&!confirm('Discard unsaved allocation drafts and change the FGI range?'))return;const data=new FormData(range),nextFrom=String(data.get('from')),nextTo=String(data.get('to'));if(!nextFrom||!nextTo||nextFrom>nextTo)throw Error('Choose a valid FGI date range.');const out=await api('allocation-board',{from:nextFrom,to:nextTo});allocationDirty().clear();X.dirty=X.fgiDirty===true||X.fgiRateDirty===true;X.allocationFrom=nextFrom;X.allocationTo=nextTo;paintAllocationBoard(out);});};await loadAllocationBoard();};
+async function applyAllocationRange(range){
+ if(allocationDirty().size&&!confirm('Discard unsaved allocation drafts and change the FGI range?'))return;
+ const data=new FormData(range),nextFrom=String(data.get('from')),nextTo=String(data.get('to'));
+ if(!nextFrom||!nextTo||nextFrom>nextTo)throw Error('Choose a valid FGI date range.');
+ const draftGeneration=X.allocationDraftGeneration;
+ const out=await api('allocation-board',{from:nextFrom,to:nextTo});
+ if(!range.isConnected)return;
+ if(X.allocationDraftGeneration!==draftGeneration)throw Error('Allocation drafts were edited while loading. Your edits were kept. Select Apply range again to change the range.');
+ allocationDirty().clear();X.dirty=X.fgiDirty===true||X.fgiRateDirty===true;
+ X.allocationFrom=nextFrom;X.allocationTo=nextTo;paintAllocationBoard(out);
+}
+fgiPage=async function(){await legacyFgiPage();X.allocationDirty=new Set();X.fgiDirty=false;X.fgiRateDirty=false;const fgiForm=$('#fgi-form');fgiForm?.addEventListener('input',event=>{if(event.target?.matches?.('[data-fgi-rate-input]'))return;X.fgiDirty=true;X.dirty=true;});const legacyForm=$('#allocation-form')?.closest('section'),legacySaved=$('#saved-allocations')?.closest('section');legacyForm?.remove();legacySaved?.remove();const today=datePacific();X.allocationTo??=today;X.allocationFrom??=priorDate(X.allocationTo,6);const daily=$('#fgi-form')?.closest('section');daily?.insertAdjacentHTML('afterend',`<section class="card allocation-board-card"><div class="actions spread"><div><h2>FGI allocation board</h2><p class="muted">Defaults to seven days. Products are ordered by highest FGI quantity. Expand first, calculate proposed hour-based allocations, review, then save.</p></div></div><form id="allocation-range" class="filters">${uiInput('from','FGI date from','date',X.allocationFrom,'required')}${uiInput('to','Through','date',X.allocationTo,'required')}<button>Apply range</button></form><div id="allocation-board"><div class="loading">Loading allocation board…</div></div><div id="saved-allocations" hidden></div></section>`);const range=$('#allocation-range');range.onsubmit=e=>{e.preventDefault();run(()=>applyAllocationRange(range));};await loadAllocationBoard();};
 
 async function adminPage(){const p=$('#panel');p.innerHTML=`<div class="page-heading"><div><p class="eyebrow">Production demonstration administration</p><h1>Keep the tool useful and simple.</h1><p class="muted">Catalog review, multi-staff Production visibility routing and versioned form content. Historical responses keep their original definitions.</p></div></div><section class="card"><h2>Accounts, password resets & website tickets</h2><p>Use the established administration controls in the production-styled workspace.</p><a class="button-link" href="workspace.html?production=1&tab=accounts">Open administration workspace ↗</a></section><section class="card"><details><summary>Station QR validation · 15 registered codes</summary><div id="station-qr-validation"></div></details></section><section class="card"><details><summary>Associate demo-account access</summary><div id="associate-admin"></div></details></section><section class="card"><details><summary>Product catalog · common and long lists</summary><div id="catalog-admin"></div></details></section>${S.user.role==='owner'?'<section class="card"><details><summary>Fictional demo break schedules</summary><div id="demo-break-admin" aria-live="polite">Loading saved schedules…</div></details></section>':''}<section class="card"><details><summary>Crews & readiness routing</summary><div id="crew-admin"></div></details></section><section class="card"><details><summary>Form definitions · Admin draft → A+ publish</summary><div id="form-admin"><div class="actions"><button data-edit-form="arr">Edit ARR</button><button data-edit-form="prr">Edit PRR</button></div><div id="definition-editor"></div></div></details></section>`;stationQrValidation();await Promise.all([catalogAdmin(),crewAdmin(),associateAdmin(),demoBreakAdmin()]);$$('[data-edit-form]').forEach(b=>b.onclick=()=>run(()=>formAdmin(b.dataset.editForm)));}
 const breakClockMinute=value=>{const [hour,minute]=value.split(':').map(Number);return hour*60+minute;};
