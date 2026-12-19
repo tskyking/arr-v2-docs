@@ -21,8 +21,7 @@ describe('lag-adjusted FGI allocation board UI', () => {
     expect(source).toContain("api('allocation-run-save'");
     expect(source).toContain('Calculate proposed allocations');
     expect(source).toContain('Save balanced allocation');
-    expect(source).toContain('Gate Passes');
-    expect(source).toContain('Prior manager allocation');
+    expect(source).toContain('<th>Gate Passes</th><th>Sim Gate Passes</th><th>Prior Manager Allocation</th>');
     expect(source).toContain('Manager allocation');
   });
 

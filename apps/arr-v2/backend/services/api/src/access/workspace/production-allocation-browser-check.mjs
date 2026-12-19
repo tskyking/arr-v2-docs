@@ -368,7 +368,32 @@ async function rejectsReversedOperations(){
  assert.deepEqual(run.operations.map(op=>op.operation),processOrder);
  assert.deepEqual(run.operations.at(-1).allocations.map(row=>row.allocated),[51,49]);
 }
-const cases={heldSave,headers:()=>deadline('headers-pending'),body:()=>deadline('body-pending'),late:()=>deadline('headers-pending',true),invalidReplies,draftRecalculation,savedAttribution,rangeKeepsNewEdits,validatesAssumptions,zeroTargetNeedsLabor,rejectsReversedOperations};
+async function mixedGateColumns(){
+ await seedReal();
+ for(const [i,operator] of operators.slice(0,2).entries()){
+  const id=`${products[1].id}-${operator.id}`,shift=await tx.get('production-shift',id),pack=shift.segments.at(-1);
+  pack.reportedMoves=i===0?0:null;
+  shift.segments.push({...pack,id:`${id}-sim`,start:pack.end,end:'2026-12-12T09:30:00Z',countSource:'simulated',reportedMoves:i===0?83:0,extras:{interruptionMinutes:30}});
+  await tx.put('production-shift',id,shift);
+ }
+ const card=page.locator('[data-allocation-detail="1"] [data-allocation-operation="Packaging"]');
+ const writes=()=>httpRequests.filter(r=>r.route==='allocation-run-save').length,before=writes();
+ await openBoard();await opened(1).click();await idle();
+ await expect(card.locator('th')).toHaveText(['Mfg. Associate','Eligible hours','Gate Passes','Sim Gate Passes','Prior Manager Allocation','Manager allocation']);
+ const cells=()=>card.locator('tbody tr').evaluateAll(rows=>rows.map(row=>Array.from(row.cells).slice(1,5).map(cell=>cell.textContent)));
+ const unsaved=[['2.00','0','83','—'],['2.00','Not counted','0','—']];
+ assert.deepEqual(await cells(),unsaved);
+ await calc(1).click();await idle();assert.deepEqual(await cells(),unsaved);
+ const [first,second]=await card.locator('[data-allocation-input]').all();
+ await expect(first).toHaveValue('50');await expect(second).toHaveValue('50');
+ await first.fill('49');await second.fill('51');await reason(1).fill('Review the separate gate context');
+ await expect(save(1)).toBeEnabled();assert.equal(writes(),before);assert.deepEqual(await tx.list('production-allocation-run'),[]);
+ await save(1).click();await idle();assert.equal(writes(),before+1);
+ const [run]=await tx.list('production-allocation-run');
+ assert.deepEqual(run.operations.at(-1).allocations.map(row=>row.allocated),[49,51]);
+ assert.deepEqual((await service('allocation-expand',{...range,family:products[1].name})).operations.at(-1).associates.map(row=>[row.gatePasses,row.simGatePasses,row.priorAllocated]),[[0,83,49],[null,0,51]]);
+}
+const cases={heldSave,headers:()=>deadline('headers-pending'),body:()=>deadline('body-pending'),late:()=>deadline('headers-pending',true),invalidReplies,draftRecalculation,savedAttribution,rangeKeepsNewEdits,validatesAssumptions,zeroTargetNeedsLabor,rejectsReversedOperations,mixedGateColumns};
 try {
  const selected=process.argv.slice(2);
  for(const name of selected.length?selected:Object.keys(cases)) {

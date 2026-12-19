@@ -82,6 +82,6 @@ describe('Models links in the production UI', () => {
   it('cache-busts the changed production assets', async () => {
     const page = await html();
     expect(page).toContain('production.css?v=demo-breaks-v3');
-    expect(page).toContain('production.js?v=fgi-calculate-v1');
+    expect(page).toContain('production.js?v=fgi-sim-gate-v1');
   });
 });

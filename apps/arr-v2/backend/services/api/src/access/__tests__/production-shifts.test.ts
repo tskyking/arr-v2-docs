@@ -6,17 +6,20 @@ import type {WorkspaceTx} from '../workspace/store.js';
 import type {User} from '../workspace/model.js';
 // Clone-on-read models transaction isolation: rejected actions never mutate persisted state.
 class MemoryTx { rows=new Map<string,any>();presenceCalls:any[]=[]; async get(k:string,id:string){return structuredClone(this.rows.get(k+':'+id));} async getMany(k:string,ids:string[]){return new Map(ids.flatMap(id=>this.rows.has(k+':'+id)?[[id,structuredClone(this.rows.get(k+':'+id))]]:[]));} async put(k:string,id:string,v:any){this.rows.set(k+':'+id,structuredClone(v));} async putMany(k:string,docs:{id:string;data:unknown}[]){for(const {id,data} of docs)await this.put(k,id,data);} async removeMany(k:string,ids:string[]){for(const id of ids)await this.remove(k,id);} async remove(k:string,id:string){this.rows.delete(k+':'+id);} async list(k:string){return [...this.rows].filter(([key])=>key.startsWith(k+':')).map(([,v])=>structuredClone(v));} async productionShiftStartConflicts(workDate:string,operators:string[]){const conflicts=new Map<string,boolean>();for(const r of await this.list('production-shift'))if(operators.includes(r.operator)){if(r.workDate===workDate)conflicts.set(r.operator,true);else if(!conflicts.has(r.operator)&&r.segments.some((s:any)=>!s.end))conflicts.set(r.operator,false);}return conflicts;} async productionShiftPresence(from:string,to:string,teams:string[],hideClosed:boolean){this.presenceCalls.push({from,to,teams,hideClosed});return (await this.list('production-shift')).filter((r:any)=>r.workDate>=from&&r.workDate<=to&&(!teams.length||teams.includes(r.team))&&(!hideClosed||r.status!=='closed')).map((r:any)=>({id:r.id,revision:r.revision,operator:r.operator,username:r.username,workDate:r.workDate,shift:r.shift,team:r.team,status:r.status}));}}
+class BoundedMemoryTx extends MemoryTx {
+ async productionShiftsForDates(from:string,to:string){return (await this.list('production-shift')).filter(r=>r.workDate>=from&&r.workDate<=to);}
+}
 const user=(id:string,role:string,forms=['arr'])=>({id,username:id,role,forms,active:true} as User);
 const manager=user('manager','manager'),managerTwo=user('manager-two','manager'),lead=user('lead','reviewer'),otherLead=user('other','reviewer'),owner=user('owner','owner'),admin=user('admin','admin');
 const op={id:'person-1',username:'person-1'},other={id:'person-2',username:'person-2'};
 const at=(h:number)=>`2026-10-01T${String(h).padStart(2,'0')}:00:00Z`;
 const assigned={stage:'Cleaning / Decontamination',station:'W1',product:'Sleeves',productId:'sleeves'};
 describe('continuous production shifts',()=>{
- let tx:MemoryTx;
+ let tx:BoundedMemoryTx;
  const call=(route:string,input:any={},u:User|undefined=undefined,o:any=op)=>shiftRoutes(tx as unknown as WorkspaceTx,u,o,route,input);
  const start=(extra:any={})=>call('production-shift-start',{workDate:'2026-10-01',shift:'day',team:'Team A',actualTime:at(8),assignment:assigned,...extra,data:{sopClarity:10,...extra.data}}).then(r=>r.shift);
  const action=async(r:any,a:string,extra:any={},u?:User,o:any=op)=>call('production-shift-action',{id:r.id,revision:r.revision,action:a,...(a==='end'?{confirmed:true}:{}),...extra},u,o);
- beforeEach(async()=>{tx=new MemoryTx();await tx.put('production-settings','main',{crewAssignments:{'person-1':{team:'Team A',leadIds:['lead'],managerIds:['manager','manager-two']},'person-2':{team:'Team A',leadIds:['other'],managerIds:['manager']}}});for(const u of [manager,managerTwo,lead,otherLead,owner,admin])await tx.put('user',u.id,u);await tx.put('production-product','sleeves',{id:'sleeves',name:'Sleeves',active:true,aliases:[]});await tx.put('production-form','arr',{identity:'production-demo-arr',version:'0.1.0',definition:initialDefinition('arr')});});
+ beforeEach(async()=>{tx=new BoundedMemoryTx();await tx.put('production-settings','main',{crewAssignments:{'person-1':{team:'Team A',leadIds:['lead'],managerIds:['manager','manager-two']},'person-2':{team:'Team A',leadIds:['other'],managerIds:['manager']}}});for(const u of [manager,managerTwo,lead,otherLead,owner,admin])await tx.put('user',u.id,u);await tx.put('production-product','sleeves',{id:'sleeves',name:'Sleeves',active:true,aliases:[]});await tx.put('production-form','arr',{identity:'production-demo-arr',version:'0.1.0',definition:initialDefinition('arr')});});
  it('preserves and validates default shift through crew settings saves',async()=>{
   await tx.put('production-operator','person-1',{...op,active:true});
   const input={revision:1,settings:{teams:['Team A','Team C'],cutoffHour:3,crewAssignments:{'person-1':{team:'Team C',defaultShift:'swing'}}}};
@@ -163,19 +166,24 @@ describe('continuous production shifts',()=>{
   const segment=s.segments[0];segment.countSource='simulated';await tx.put('production-shift',s.id,s);
   const saveCounts=(counts:object)=>action(s,'segment-counts',{segmentId:segment.id,...counts}).then(out=>out.shift);
   const sources=()=>allocationSources(tx as unknown as WorkspaceTx,s.workDate,'Sleeves',assigned.stage);
+  const attributionSources=async()=>(await allocationSourcesForWindows(tx as unknown as WorkspaceTx,'Sleeves',[{operation:assigned.stage,from:s.workDate,to:s.workDate}])).get(assigned.stage)!;
   s=await saveCounts(input);
   const saved=(await call('production-shift-detail',{id:s.id})).shift;
   expect(saved.segments[0]).toMatchObject({reportedMoves:50,countSource:'simulated',extras:{rejected:2,countType:'exact'}});
   expect(saved.history.at(-1).after.segments[0].countSource).toBe('simulated');
   expect(await sources()).toEqual([]);
+  expect(await attributionSources()).toMatchObject([{reportedMoves:null,simGatePasses:50,minutes:120}]);
   s=await saveCounts({gatePasses:0});
   expect(s.segments[0]).toMatchObject({reportedMoves:0,extras:{rejected:2,countType:'exact'}});
   expect(s.segments[0].countSource).toBeUndefined();
   expect(await sources()).toMatchObject([{reportedMoves:0}]);
+  expect(await attributionSources()).toMatchObject([{reportedMoves:0,minutes:120}]);
+  expect((await attributionSources())[0]).not.toHaveProperty('simGatePasses');
   s=await saveCounts({gateHolds:0});
   expect(s.segments[0]).toMatchObject({reportedMoves:0,extras:{rejected:0}});
   s=await saveCounts({gatePasses:''});
   expect(s.segments[0]).toMatchObject({reportedMoves:null,extras:{rejected:0,countType:'not_counted'}});
+  expect(await attributionSources()).toMatchObject([{reportedMoves:null,minutes:120}]);
   s=await saveCounts({gateHolds:''});
   expect(s.segments[0].reportedMoves).toBeNull();
   expect(s.segments[0].extras.rejected).toBeUndefined();
@@ -213,10 +221,7 @@ describe('continuous production shifts',()=>{
    await tx.put('production-shift',id,{id,workDate,segments:[segment(assigned.stage,workDate),segment(secondStage,workDate)]});
   }
   await tx.put('production-shift','gap',{id:'gap',workDate:'2026-10-02'});
-  const bounded=Object.assign(tx,{async productionShiftsForDates(from:string,to:string){
-   return (await tx.list('production-shift')).filter(r=>r.workDate>=from&&r.workDate<=to);
-  }});
-  const rows=await allocationSourcesForWindows(bounded as unknown as WorkspaceTx,'Sleeves',[
+  const rows=await allocationSourcesForWindows(tx as unknown as WorkspaceTx,'Sleeves',[
    {operation:assigned.stage,from:firstDate,to:firstDate},{operation:secondStage,from:secondDate,to:secondDate},
   ]);
   expect([...rows].map(([stage,sources])=>[stage,sources.map(r=>[r.sourceId,r.minutes])])).toEqual([

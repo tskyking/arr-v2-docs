@@ -89,17 +89,31 @@ async function currentRunPreview(tx:WorkspaceTx,from:string,to:string,familyInpu
  const fgiRecords=(await tx.list<any>('production-fgi')).filter(r=>r.workDate>=from&&r.workDate<=to).sort((a,b)=>a.workDate.localeCompare(b.workDate));
  let fgi=0;for(const record of fgiRecords)for(const row of record.rows||[])if(row.family===family)fgi+=row.quantity;check(Number.isSafeInteger(fgi)&&fgi>=0,'Invalid aggregate FGI.');check(fgiRecords.some(r=>r.rows?.some((v:any)=>v.family===family)),'No FGI exists for this product in the selected range.');
  const fgiRevisions=fgiRecords.map(r=>({workDate:r.workDate,revision:r.revision}));
- const targets=calculateOperationTargets(fgi,profile),operations=[] as any[],sourceFingerprint=[] as any[];
+ const targets=calculateOperationTargets(fgi,profile),operations=[] as any[];
  const windows=targets.map(target=>({operation:target.operation,from:dayOffset(from,-target.lagDays),to:dayOffset(to,-target.lagDays)}));
  const sourcesByOperation=await allocationSourcesForWindows(tx,family,windows);
- for(const [i,target] of targets.entries()){const {from,to}=windows[i],sourceWindow={from,to};const sources=sourcesByOperation.get(target.operation)!;sourceFingerprint.push({operation:target.operation,sourceWindow,sources:sources.map((s:any)=>({sourceId:s.sourceId,sourceRevision:s.sourceRevision,sourceDate:s.sourceDate,operator:s.operator,username:s.username,minutes:s.minutes,grossMinutes:s.grossMinutes,downtimeMinutes:s.downtimeMinutes,reportedMoves:s.reportedMoves}))});
-  const byAssociate=new Map<string,any>();for(const s of sources){const row=byAssociate.get(s.operator)||{operator:s.operator,username:s.username,minutes:0,gatePasses:null,partialGatePasses:false};row.minutes+=s.minutes;if(s.reportedMoves===null||s.reportedMoves===undefined)row.partialGatePasses=true;else row.gatePasses=(row.gatePasses??0)+s.reportedMoves;byAssociate.set(s.operator,row);}
-  const associates=[...byAssociate.values()].filter(v=>v.minutes>0).sort((a,b)=>a.operator.localeCompare(b.operator)),canAllocate=associates.length>0;const proposed=canAllocate?distribute(target.target,associates.map(v=>v.minutes)):[],priorAllocations=structuredClone(prior?.operations?.find((v:any)=>v.operation===target.operation)?.allocations||[]),priorByAssociate=new Map(priorAllocations.map((v:any)=>[v.operator,v.allocated]));associates.forEach((v,i)=>{v.hours=v.minutes/60;v.eligibleMinutes=v.minutes;v.eligibleHours=v.hours;v.priorAllocated=priorByAssociate.get(v.operator)??null;v.proposed=proposed[i];});
+ const sourceRevisions=windows.map(({operation,from,to})=>({operation,sourceWindow:{from,to},sources:sourcesByOperation.get(operation)!}));
+ for(const [i,target] of targets.entries()){
+  const {sourceWindow,sources}=sourceRevisions[i];
+  const byAssociate=new Map<string,{operator:string;username:string;minutes:number;gatePasses:number|null;partialGatePasses:boolean;simGatePasses:number|null;partialSimGatePasses:boolean}>();
+  for(const s of sources){
+   const row=byAssociate.get(s.operator)||{operator:s.operator,username:s.username,minutes:0,gatePasses:null,partialGatePasses:false,simGatePasses:null,partialSimGatePasses:false};
+   row.minutes+=s.minutes;
+   if(s.simGatePasses!==undefined){if(s.simGatePasses===null)row.partialSimGatePasses=true;else row.simGatePasses=(row.simGatePasses??0)+s.simGatePasses;}
+   else if(s.reportedMoves==null)row.partialGatePasses=true;
+   else row.gatePasses=(row.gatePasses??0)+s.reportedMoves;
+   byAssociate.set(s.operator,row);
+  }
+  const rows=[...byAssociate.values()].sort((a,b)=>a.operator.localeCompare(b.operator)),canAllocate=rows.length>0;const proposed=canAllocate?distribute(target.target,rows.map(v=>v.minutes)):[],priorAllocations=structuredClone(prior?.operations?.find((v:any)=>v.operation===target.operation)?.allocations||[]),priorByAssociate=new Map(priorAllocations.map((v:any)=>[v.operator,v.allocated]));
+  const associates=rows.map((row,i)=>({...row,hours:row.minutes/60,eligibleMinutes:row.minutes,eligibleHours:row.minutes/60,priorAllocated:priorByAssociate.get(row.operator)??null,proposed:proposed[i]}));
   operations.push({...target,sourceWindow,associates,priorAllocations,canAllocate});
  }
- const fingerprintSources=sourceFingerprint.map(({sources,...operation}:any)=>({...operation,sources:sources.map(({sourceId,operator,minutes,reportedMoves}:any)=>({sourceId,operator,minutes,reportedMoves}))}));
+ // Keep the old fingerprint for unchanged manual, positive-net sources. Newly
+ // eligible simulated rows (even uncounted) carry a separate field; removed
+ // zero-net rows also intentionally stale old previews/runs that used them.
+ const fingerprintSources=sourceRevisions.map(({sources,...operation})=>({...operation,sources:sources.map(({sourceId,operator,minutes,reportedMoves,simGatePasses})=>({sourceId,operator,minutes,reportedMoves,...(simGatePasses!==undefined?{simGatePasses}:{})}))}));
  const fingerprint=sha256(JSON.stringify({from,to,family,fgi,appliedProfile:profile,sources:fingerprintSources}));
- return{id:runId(from,to,family),from,to,family,fgi,defaultProfile:structuredClone(DEFAULT_ALLOCATION_PROFILE),appliedProfile:profile,profileAssumption:'demo assumptions only: editable per allocation run.',fgiRevisions,sourceRevisions:sourceFingerprint,fingerprint,savedFingerprint:prior?.fingerprint||null,stale:!!prior&&prior.fingerprint!==fingerprint,revision:prior?.revision||0,operations,demo:true};
+ return{id:runId(from,to,family),from,to,family,fgi,defaultProfile:structuredClone(DEFAULT_ALLOCATION_PROFILE),appliedProfile:profile,profileAssumption:'demo assumptions only: editable per allocation run.',fgiRevisions,sourceRevisions,fingerprint,savedFingerprint:prior?.fingerprint||null,stale:!!prior&&prior.fingerprint!==fingerprint,revision:prior?.revision||0,operations,demo:true};
 }
 export async function productionAllocations(tx:WorkspaceTx,u:User|undefined,route:string,input:any):Promise<any|undefined>{
  const runRoutes=['production-allocation-board','production-allocation-expand','production-allocation-calculate','production-allocation-run-save'];
