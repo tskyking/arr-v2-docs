@@ -22,7 +22,7 @@ async function seedCrew(count = 10, day = date, shift: 'day' | 'swing' = 'day') 
       const row: DemoRefresherShift = {
         id, source: 'fictional_fixture', operator: `person-${n}`, workDate: day, shift,
         revision: 1, status: 'in_progress', segments: [{
-          id: `${id}:initial`, kind: 'production', assignment, start: demoShiftWindow(day, shift)!.start,
+          id: `${id}:initial`, kind: 'production', assignment, start: demoShiftWindow(day, shift, 'seven-day')!.start,
           end: null, gatePasses: 7,
         }],
       };
@@ -51,6 +51,20 @@ beforeEach(async () => {
 afterEach(async () => { await db.close(); });
 
 describe('local fictional ARR refresher', () => {
+  it('schedules and advances a Sunday fixture only with the seven-day calendar', async () => {
+    const sunday = '2026-10-11';
+    await seedCrew(10, sunday);
+    clock = at('15:00', sunday);
+    const target = new Date(at('15:30', sunday));
+    expect(await refresher.schedule(sunday, 'day', target)).toBeNull();
+    const weekend = createDemoRefresher(store, () => new Date(clock), 'seven-day');
+    expect(await weekend.schedule(sunday, 'day', target)).toMatchObject({ workDate: sunday });
+    clock = at('15:30', sunday);
+    await weekend.advance(sunday, 'day');
+    clock = at('16:00', sunday);
+    expect(await weekend.advance(sunday, 'day')).toMatchObject({ trainees: [{ status: 'completed' }] });
+    expect((await readShift(shiftId(1, sunday)))?.revision).toBe(3);
+  });
   it('durably records a simulated Supervisor sign-off and resumes the same assignment', async () => {
     await seedCrew();
     const planned = await schedule();

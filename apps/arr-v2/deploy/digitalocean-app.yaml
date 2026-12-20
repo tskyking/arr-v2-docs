@@ -29,6 +29,14 @@ services:
       - key: API_PREFIX
         value: /api
         scope: RUN_TIME
+      # Keep scheduler writes disabled in this draft. Inject approved JSON only
+      # into the target service's private runtime secrets; see HOSTED-SHIFT-SCHEDULER.md.
+      - key: ARR_PRODUCTION_DEMO_MODE
+        value: "off"
+        scope: RUN_TIME
+      - key: ARR_PRODUCTION_DEMO_WEEKEND_MODE
+        value: "off"
+        scope: RUN_TIME
       # App Platform local filesystems are ephemeral; keep DATA_DIR only for prototype uploads.
       # Use Managed Databases or Spaces before relying on durable dashboard/review links.
       - key: DATA_DIR

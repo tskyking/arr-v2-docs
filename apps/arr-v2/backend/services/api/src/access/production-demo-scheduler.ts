@@ -2,18 +2,24 @@ import { isIP } from 'node:net';
 import { Pool } from 'pg';
 import { createProductionDemoAdapter, productionDemoHandoffDate, productionDemoStartupDate, validProductionDemoHandoff,
   validProductionDemoStartup, type ProductionDemoApproval } from './workspace/production-demo-adapter.js';
-import { demoShiftWindow } from './workspace/production-demo-planning.js';
+import { demoShiftWindow, type DemoScheduleDays } from './workspace/production-demo-planning.js';
+import { createProductionDemoWeekend, productionDemoWeekendInTime, productionDemoWeekendScope,
+  validateProductionDemoWeekendApproval, type ProductionDemoWeekendApproval } from './workspace/production-demo-weekend.js';
+import { productionDemoWeekendWindow } from './workspace/production-demo-weekend-window.js';
 import { dayOffset, productionConfig, workToday } from './workspace/production-model.js';
 import { WorkspaceStore } from './workspace/store.js';
 
 const scope = 'approved_fictional_arr';
 const minute = 60_000;
 type Crew = Pick<ProductionDemoApproval, 'roster' | 'products'>;
+type Database = { host: string; port: number; database: string; user: string; password: string; ca?: string };
+type Mode = 'preview' | 'apply';
+type WeekendConfig = Readonly<{ mode: Mode; database: Database; approval: ProductionDemoWeekendApproval }>;
 type Config = Readonly<{
-  mode: 'preview' | 'apply'; activatedAt: string; managerId: string;
+  mode: Mode; activatedAt: string; managerId: string; scheduleDays?: DemoScheduleDays;
   day?: Crew; swing?: Crew; catchUp?: NonNullable<ProductionDemoApproval['startup']>;
   handoff?: NonNullable<ProductionDemoApproval['handoff']>;
-  database: { host: string; port: number; database: string; user: string; password: string; ca?: string };
+  database: Database;
 }>;
 
 const invalid = () => new Error('Invalid production demo scheduler configuration');
@@ -46,24 +52,31 @@ function readCrew(value: unknown): Crew {
   return { roster, products };
 }
 
+function readDatabase(env: NodeJS.ProcessEnv, pin: unknown): Database {
+  if (!record(pin) || !only(pin, ['host', 'port', 'name']) || env.ARR_PRODUCTION_DEMO_DATASET !== scope ||
+      env.TSCHUTES_LOCAL === 'true' || env.DATABASE_SSL === 'false' || !env.DATABASE_URL) throw invalid();
+  const url = new URL(env.DATABASE_URL);
+  const host = url.hostname, port = Number(url.port || '5432'), database = decodeURIComponent(url.pathname.slice(1));
+  const user = decodeURIComponent(url.username), password = decodeURIComponent(url.password);
+  if (!['postgres:', 'postgresql:'].includes(url.protocol) || !user || !password || user.includes('\0') || password.includes('\0') || url.hash ||
+      !host.includes('.') || isIP(host) || !/^[a-z0-9.-]+$/.test(host) || /(?:^|\.)(?:localhost|local)\.?$/.test(host) ||
+      !token(database) || host !== pin.host || port === 0 || port !== pin.port || database !== pin.name ||
+      [...url.searchParams].some(([key, value]) => key !== 'sslmode' || !['require', 'verify-ca', 'verify-full'].includes(value))) throw invalid();
+  return { host, port, database, user, password, ca: env.ARR_PRODUCTION_DEMO_DATABASE_CA || env.TSCHUTES_DATABASE_CA };
+}
+
 export function readProductionDemoConfig(env: NodeJS.ProcessEnv): Config | undefined {
   const mode = env.ARR_PRODUCTION_DEMO_MODE;
   if (mode === undefined || mode === 'off') return undefined;
-  if ((mode !== 'preview' && mode !== 'apply') || env.ARR_PRODUCTION_DEMO_DATASET !== scope ||
-      env.TSCHUTES_LOCAL === 'true' || env.DATABASE_SSL === 'false' || !env.DATABASE_URL ||
-      !env.ARR_PRODUCTION_DEMO_APPROVAL || env.ARR_PRODUCTION_DEMO_APPROVAL.length > 32_768) throw invalid();
+  if ((mode !== 'preview' && mode !== 'apply') || !env.ARR_PRODUCTION_DEMO_APPROVAL ||
+      env.ARR_PRODUCTION_DEMO_APPROVAL.length > 32_768) throw invalid();
   try {
     const raw: unknown = JSON.parse(env.ARR_PRODUCTION_DEMO_APPROVAL);
-    if (!record(raw) || !only(raw, ['database', 'activatedAt', 'managerId', 'day', 'swing', 'catchUp', 'handoff']) || !token(raw.managerId) ||
-        !record(raw.database) || !only(raw.database, ['host', 'port', 'name']) || !utcTimestamp(raw.activatedAt) ||
+    if (!record(raw) || !only(raw, ['database', 'activatedAt', 'managerId', 'scheduleDays', 'day', 'swing', 'catchUp', 'handoff']) || !token(raw.managerId) ||
+        (raw.scheduleDays !== undefined && raw.scheduleDays !== 'weekdays' && raw.scheduleDays !== 'seven-day') ||
+        !utcTimestamp(raw.activatedAt) ||
         (!raw.day && !raw.swing)) throw invalid();
-    const url = new URL(env.DATABASE_URL);
-    const host = url.hostname, port = Number(url.port || '5432'), database = decodeURIComponent(url.pathname.slice(1));
-    const user = decodeURIComponent(url.username), password = decodeURIComponent(url.password);
-    if (!['postgres:', 'postgresql:'].includes(url.protocol) || !user || !password || user.includes('\0') || password.includes('\0') || url.hash ||
-        !host.includes('.') || isIP(host) || !/^[a-z0-9.-]+$/.test(host) || /(?:^|\.)(?:localhost|local)\.?$/.test(host) ||
-        !token(database) || host !== raw.database.host || port === 0 || port !== raw.database.port || database !== raw.database.name ||
-        [...url.searchParams].some(([key, value]) => key !== 'sslmode' || !['require', 'verify-ca', 'verify-full'].includes(value))) throw invalid();
+    const database = readDatabase(env, raw.database);
     const { activatedAt } = raw;
     const day = raw.day === undefined ? undefined : readCrew(raw.day);
     const swing = raw.swing === undefined ? undefined : readCrew(raw.swing);
@@ -85,15 +98,42 @@ export function readProductionDemoConfig(env: NodeJS.ProcessEnv): Config | undef
           !validProductionDemoHandoff({ deadline: h.deadline, records: h.records }, activatedAt, day.roster)) throw invalid();
       handoff = { deadline: h.deadline, records: h.records };
     }
-    return { mode, activatedAt, managerId: raw.managerId, day, swing, catchUp, handoff, database: { host, port, database, user, password, ca: env.ARR_PRODUCTION_DEMO_DATABASE_CA || env.TSCHUTES_DATABASE_CA } };
+    return { mode, activatedAt, managerId: raw.managerId, scheduleDays: raw.scheduleDays, day, swing, catchUp, handoff, database };
   } catch {
     throw invalid();
   }
 }
 
+export function readProductionDemoWeekendConfig(env: NodeJS.ProcessEnv): WeekendConfig | undefined {
+  const mode = env.ARR_PRODUCTION_DEMO_WEEKEND_MODE;
+  if (mode === undefined || mode === 'off') return undefined;
+  const json = env.ARR_PRODUCTION_DEMO_WEEKEND_APPROVAL;
+  if ((mode !== 'preview' && mode !== 'apply') || !json || json.length > 32_768) throw invalid();
+  try {
+    const raw: unknown = JSON.parse(json);
+    if (!record(raw) || !only(raw, ['database', 'scope', 'managerId', 'deadline', 'targets']) ||
+        raw.scope !== productionDemoWeekendScope || !token(raw.managerId) || !utcTimestamp(raw.deadline) ||
+        !Array.isArray(raw.targets) || raw.targets.length !== 4) throw invalid();
+    const database = readDatabase(env, raw.database);
+    const targets = raw.targets.map((value: unknown): ProductionDemoWeekendApproval['targets'][number] => {
+      if (!record(value) || !only(value, ['workDate', 'shift', 'roster', 'products']) || typeof value.workDate !== 'string' ||
+          (value.shift !== 'day' && value.shift !== 'swing')) throw invalid();
+      const { workDate, shift, roster, products } = value;
+      return { workDate, shift, ...readCrew({ roster, products }) };
+    });
+    const approval: ProductionDemoWeekendApproval = { scope: productionDemoWeekendScope, managerId: raw.managerId, deadline: raw.deadline, targets };
+    validateProductionDemoWeekendApproval(approval);
+    return { mode, database, approval };
+  } catch { throw invalid(); }
+}
+
+export function createProductionDemoWeekendSchedule(store: WorkspaceStore, config: WeekendConfig, clock = () => new Date()) {
+  return createProductionDemoWeekend(store, config.approval, config.mode, clock);
+}
+
 /** The adapter owns event timings and writes; the scheduler only selects bounded, approved windows. */
-export function createProductionDemoSchedule(store: WorkspaceStore, config: Config, clock = () => new Date()) {
-  const { activatedAt, catchUp, mode } = config;
+export function createProductionDemoSchedule(store: WorkspaceStore, config: Config, clock = () => new Date(), weekend?: WeekendConfig) {
+  const { activatedAt, catchUp, mode, scheduleDays } = config;
   const activation = Date.parse(activatedAt);
   return {
     async tick(signal?: AbortSignal) {
@@ -103,7 +143,7 @@ export function createProductionDemoSchedule(store: WorkspaceStore, config: Conf
       const today = workToday(now);
       for (const [workDate, shift] of [[dayOffset(today, -1), 'swing'], [today, 'day'], [today, 'swing']] as const) {
         if (signal?.aborted) break;
-        const crew = config[shift], window = crew && demoShiftWindow(workDate, shift);
+        const crew = config[shift], window = crew && demoShiftWindow(workDate, shift, scheduleDays);
         if (!crew || !window) continue;
         const start = Date.parse(window.start), end = Date.parse(window.end);
         const startup = shift === 'day' && workDate === productionDemoStartupDate ? catchUp : undefined;
@@ -112,7 +152,10 @@ export function createProductionDemoSchedule(store: WorkspaceStore, config: Conf
         const adapter = createProductionDemoAdapter(store, {
           scope, activatedAt, managerId: config.managerId, workDate, shift, ...crew, ...(startup ? { startup } : {}),
           ...(handoff ? { handoff } : {}),
-        }, { enabled: true, mode }, clock);
+        }, { enabled: true, mode, scheduleDays,
+          ...(weekend?.mode === 'apply' && productionDemoWeekendWindow(workDate, shift)
+            ? { weekendReserved: (now: number) => productionDemoWeekendInTime(weekend.approval, now) } : {}),
+        }, clock);
         outcomes.push({ workDate, shift, result: await adapter.tick() });
       }
       return outcomes;
@@ -194,15 +237,11 @@ class ProvisionedWorkspaceStore extends WorkspaceStore {
   override async init() { /* Pool verifies the real database and workspace on each new connection. */ }
 }
 
-export function startHostedProductionDemoScheduler(env = process.env) {
-  let config: Config | undefined;
-  try { config = readProductionDemoConfig(env); }
-  catch { console.warn('[production-demo] disabled: invalid configuration'); return; }
-  if (!config) return;
-  const { ca, ...database } = config.database;
+type SchedulerName = 'production-demo' | 'production-demo-weekend';
+function createHostedPool({ ca, ...database }: Database, name: SchedulerName) {
   const pool = new Pool({
     ...database, max: 1, ssl: { rejectUnauthorized: true, ...(ca ? { ca } : {}) },
-    application_name: 'arr-production-demo', options: '-c search_path=public',
+    application_name: `arr-${name}`, options: '-c search_path=public',
     connectionTimeoutMillis: 5_000, idleTimeoutMillis: 60_000, lock_timeout: 2_000,
     statement_timeout: 5_000, query_timeout: 7_000, idle_in_transaction_session_timeout: 5_000,
     onConnect: async (client) => {
@@ -216,28 +255,68 @@ export function startHostedProductionDemoScheduler(env = process.env) {
       }
     },
   });
-  pool.on('error', () => console.warn('[production-demo] idle_connection_error'));
-  const schedule = createProductionDemoSchedule(new ProvisionedWorkspaceStore(pool), config);
+  pool.on('error', () => console.warn(`[${name}] idle_connection_error`));
+  return pool;
+}
+
+function startHostedLoop(name: SchedulerName, database: Database,
+  dispatch: (store: WorkspaceStore) => (signal: AbortSignal) => Promise<void>, eligible?: () => boolean) {
+  const pool = createHostedPool(database, name);
+  const tick = dispatch(new ProvisionedWorkspaceStore(pool));
   let ready = false;
-  let previous = new Map<string, string>();
   const loop = startProductionDemoLoop(async (signal) => {
+    if (eligible && !eligible()) return;
     if (!ready) {
       try { await pool.query('SELECT 1'); }
       catch (error) { throw startupFailure(error); }
       if (signal.aborted) return;
       ready = true;
-      console.info('[production-demo] database_verified');
+      console.info(`[${name}] database_verified`);
     }
-    const results = await schedule.tick(signal);
-    if (signal.aborted) return;
-    const current = new Map<string, string>();
-    for (const { workDate, shift, result } of results) {
-      const key = `${workDate}:${shift}`;
-      const summary = JSON.stringify(result); // Adapter returns status + aggregate counts only.
-      current.set(key, summary);
-      if (summary !== previous.get(key)) console.info('[production-demo]', key, summary);
-    }
-    previous = current;
-  }, (status, category) => console.warn(`[production-demo] ${status}${category ? ` ${category}` : ''}`));
+    await tick(signal);
+  }, (status, category) => console.warn(`[${name}] ${status}${category ? ` ${category}` : ''}`));
   return { async stop() { await loop.stop(); await pool.end(); } };
+}
+
+export function startHostedProductionDemoScheduler(env = process.env) {
+  let config: Config | undefined, weekend: WeekendConfig | undefined;
+  try { config = readProductionDemoConfig(env); }
+  catch { console.warn('[production-demo] disabled: invalid configuration'); }
+  try { weekend = readProductionDemoWeekendConfig(env); }
+  catch { console.warn('[production-demo-weekend] disabled: invalid configuration'); }
+  const handles: { stop(): Promise<void> }[] = [];
+  if (config) {
+    const forward = config;
+    handles.push(startHostedLoop('production-demo', forward.database, store => {
+      const schedule = createProductionDemoSchedule(store, forward, undefined, weekend);
+      let previous = new Map<string, string>();
+      return async signal => {
+        const results = await schedule.tick(signal);
+        if (signal.aborted) return;
+        const current = new Map<string, string>();
+        for (const { workDate, shift, result } of results) {
+          const key = `${workDate}:${shift}`;
+          const summary = JSON.stringify(result); // Only fixed statuses and aggregates.
+          current.set(key, summary);
+          if (summary !== previous.get(key)) console.info('[production-demo]', key, summary);
+        }
+        previous = current;
+      };
+    }));
+  }
+  if (weekend) {
+    const exception = weekend;
+    handles.push(startHostedLoop('production-demo-weekend', exception.database, store => {
+      const schedule = createProductionDemoWeekendSchedule(store, exception);
+      let previous: string | undefined;
+      return async signal => {
+        const result = await schedule.tick(signal);
+        if (signal.aborted) return;
+        const summary = JSON.stringify({ mode: exception.mode, ...result }); // Only fixed windows, statuses and aggregates.
+        if (summary !== previous) console.info('[production-demo-weekend]', summary);
+        previous = summary;
+      };
+    }, () => productionDemoWeekendInTime(exception.approval, Date.now())));
+  }
+  if (handles.length) return { async stop() { await Promise.all(handles.map(handle => handle.stop())); } };
 }

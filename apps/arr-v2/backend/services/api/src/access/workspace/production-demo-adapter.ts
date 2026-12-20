@@ -2,7 +2,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { id, type User } from './model.js';
 import type { Product } from './production-catalog.js';
 import { demoProductionMilliseconds, demoRotationRounds, demoShiftWindow, planDemoCloseout, planDemoRotation,
-  simulateDemoGateCount, type DemoShift, type DemoShiftWindow, type DemoCrewAssignment, type DemoManualProtection } from './production-demo-planning.js';
+  simulateDemoGateCount, type DemoShift, type DemoShiftWindow, type DemoCrewAssignment, type DemoManualProtection,
+  type DemoScheduleDays } from './production-demo-planning.js';
 import { demoRefresherCohort, demoRefresherCompletion, demoRefresherFinishValid, demoRefresherStartEnd } from './production-demo-refresher.js';
 import { pacificShiftEnd, pacificShiftStart, productionConfig } from './production-model.js';
 import {
@@ -14,7 +15,8 @@ import type { WorkspaceStore } from './store.js';
 
 import { defaultDemoBreakSchedule, productionDemoRunKind, readDemoBreakSchedule, type DemoBreakSchedule } from './production-demo-breaks.js';
 export { productionDemoRunKind } from './production-demo-breaks.js';
-const service = 'arr-demo-shift-automation';
+export const productionDemoService = 'arr-demo-shift-automation';
+const service = productionDemoService;
 const source = 'fictional_demo_automation' as const;
 const minute = 60_000;
 const fictional = /^person-(?:[1-9]|[12]\d|30)$/;
@@ -37,12 +39,14 @@ export type ProductionDemoApproval = Readonly<{
   handoff?: Readonly<{ deadline: string; records: readonly Readonly<{ id: string; revision: number; segmentId: string;
     operatorId: string; productId: string; stage: string }>[] }>;
 }>;
-export type ProductionDemoOptions = Readonly<{ enabled?: boolean; mode?: 'apply' | 'preview' }>;
+export type ProductionDemoOptions = Readonly<{ enabled?: boolean; mode?: 'apply' | 'preview'; scheduleDays?: DemoScheduleDays;
+  weekendReserved?: (now: number) => boolean }>;
 type Account = { id: string; username: string; active: boolean; role: string; profile?: { firstName?: string; lastName?: string } };
 type Cursor = { id: string; revision: number; segmentId: string; productId: string; stage: string;
   round: number | null; openedAt: string; manualProtection?: DemoManualProtection };
 type Run = { approval: ProductionDemoApproval; managerId: string; owned: Record<string, Cursor>;
   breakSchedule?: DemoBreakSchedule;
+  weekend?: Record<string, string>;
   refreshers?: Record<string, { start: string; end: string; completedAt?: string }> };
 
 export function validProductionDemoStartup(startup: NonNullable<ProductionDemoApproval['startup']>, activatedAt: string,
@@ -66,7 +70,7 @@ export function validProductionDemoHandoff(handoff: NonNullable<ProductionDemoAp
       roster.some(r => r.operatorId === pin.operatorId && r.productId === pin.productId) && productionConfig.stages.includes(pin.stage));
 }
 
-function validateApproval(approval: ProductionDemoApproval) {
+export function validateApproval(approval: ProductionDemoApproval) {
   const products = new Map(approval.products.map(p => [p.productId, p]));
   if (approval.scope !== 'approved_fictional_arr' || !pinToken(approval.managerId) || !['day', 'swing'].includes(approval.shift) ||
       (approval.startup !== undefined && (approval.workDate !== productionDemoStartupDate || approval.shift !== 'day' ||
@@ -84,7 +88,7 @@ function validateApproval(approval: ProductionDemoApproval) {
           p.rates[stage] > Number.MAX_SAFE_INTEGER / 24))) throw new Error('Invalid fictional ARR shift approval');
 }
 
-const simulationAudit = (at: string, scheduledAt: string, effectiveAt: string) =>
+export const simulationAudit = (at: string, scheduledAt: string, effectiveAt: string) =>
   ({ by: service, role: 'service', at, automation: { source, scheduledAt, effectiveAt } });
 
 const resumableManagerActions = new Set(['correct', 'segment-counts', 'changeover', 'comment', 'reviewed', 'share', 'retract']);
@@ -111,12 +115,12 @@ function auditedManagerProtection(row: ProductionShift, cursor: Cursor, manager:
 }
 
 type FinishAction = 'demo-rotate' | 'demo-cleanup' | 'quick-close' | 'demo-training-start';
-function nextSegment(kind: ShiftSegment['kind'], start: string, stage: string, product: Product): ShiftSegment {
+export function nextSegment(kind: ShiftSegment['kind'], start: string, stage: string, product: Product): ShiftSegment {
   return { id: id(), kind, start, end: null, stage, station: stage, product: product.name, productId: product.id,
     reportedMoves: null, ...(kind === 'production' ? { sopReadySource: 'demo_preselected' } : {}) };
 }
 
-function finishAssignment(row: ProductionShift, window: DemoShiftWindow, product: Product, plan: ProductApproval,
+export function finishAssignment(row: ProductionShift, window: DemoShiftWindow, product: Product, plan: ProductApproval,
   crew: readonly DemoCrewAssignment[], action: FinishAction, at: string, scheduledAt: string, boundary: string, openedAt: string,
   preserveManualCount = false) {
   const before = productionShiftSnapshot(row), last = row.segments.at(-1)!;
@@ -142,6 +146,16 @@ function finishAssignment(row: ProductionShift, window: DemoShiftWindow, product
   reviseProductionShift(row, action, before, 'Fictional demo automation: simulated production and gate quantities.', simulationAudit(at, scheduledAt, boundary));
 }
 
+export function completeDemoTraining(row: ProductionShift, product: Product, at: string, end: string) {
+  const before = productionShiftSnapshot(row), active = row.segments.at(-1)!;
+  active.end = end;
+  row.segments.push(nextSegment('production', end, active.stage, product));
+  const completion = demoRefresherCompletion();
+  row.readiness = { status: 'confirmed', confirmedBy: service, confirmedAt: at, effectiveAt: end, ...completion };
+  timeline(row.segments);
+  reviseProductionShift(row, 'demo-training-return', before, completion.note, simulationAudit(at, end, end));
+}
+
 /** Internal entry point only. Does not seed, authenticate a human, or start a schedule. */
 export function createProductionDemoAdapter(store: WorkspaceStore, input: ProductionDemoApproval,
   options: ProductionDemoOptions = {}, clock = () => new Date()) {
@@ -149,7 +163,7 @@ export function createProductionDemoAdapter(store: WorkspaceStore, input: Produc
   const { enabled, mode = 'preview' } = options;
   validateApproval(approval);
   const { workDate, shift, activatedAt } = approval;
-  const baseWindow = demoShiftWindow(workDate, shift);
+  const baseWindow = demoShiftWindow(workDate, shift, options.scheduleDays);
   const key = `${workDate}:${shift}`;
   const activation = instant(activatedAt);
   return {
@@ -167,9 +181,10 @@ export function createProductionDemoAdapter(store: WorkspaceStore, input: Produc
           return { ...result, status: 'scope_unavailable' };
         }
         const existing = await tx.get<Run>(productionDemoRunKind, key);
-        if (existing && (existing.managerId !== manager.id || !isDeepStrictEqual(existing.approval, approval))) {
+        if (existing && (existing.weekend || existing.managerId !== manager.id || !isDeepStrictEqual(existing.approval, approval))) {
           return { ...result, status: 'approval_changed' };
         }
+        if (!existing && options.weekendReserved?.(now)) return { ...result, status: 'weekend_reserved' };
         const exception = approval.handoff ?? approval.startup;
         const breakSchedule = existing ? existing.breakSchedule ?? defaultDemoBreakSchedule
           : approval.handoff ? defaultDemoBreakSchedule : await readDemoBreakSchedule(tx, shift);
@@ -276,13 +291,7 @@ export function createProductionDemoAdapter(store: WorkspaceStore, input: Produc
             if (active.kind === 'training') {
               if (!refresher || refresher.start !== active.start || !demoRefresherFinishValid(window, active.start, refresher.end) ||
                   now < instant(refresher.end)) continue;
-              const before = productionShiftSnapshot(row);
-              active.end = refresher.end;
-              row.segments.push(nextSegment('production', refresher.end, active.stage, product));
-              const completion = demoRefresherCompletion();
-              row.readiness = { status: 'confirmed', confirmedBy: service, confirmedAt: at, effectiveAt: refresher.end, ...completion };
-              timeline(row.segments);
-              reviseProductionShift(row, 'demo-training-return', before, completion.note, simulationAudit(at, refresher.end, refresher.end));
+              completeDemoTraining(row, product, at, refresher.end);
               refresher.completedAt = at;
               updateCursor(row, cursor);
               result.trainingCompleted++;

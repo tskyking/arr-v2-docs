@@ -1,4 +1,4 @@
-import { demoBreakRanges, demoShiftWindow, type DemoShift, type DemoShiftWindow } from './production-demo-planning.js';
+import { demoBreakRanges, demoShiftWindow, type DemoShift, type DemoShiftWindow, type DemoScheduleDays } from './production-demo-planning.js';
 import type { WorkspaceStore } from './store.js';
 
 // Local fixture documents only. Do not read or write Production shifts, operators, or readiness.
@@ -75,12 +75,13 @@ export function demoRefresherCohort<T extends { operator: string }>(candidates: 
 const runKey = (workDate: string, shift: DemoShift) => `${workDate}:${shift}`;
 
 /** Trusted local entry point. Call schedule once per fixture shift, then advance with the local clock. */
-export function createDemoRefresher(store: WorkspaceStore, clock: () => Date = () => new Date()) {
+export function createDemoRefresher(store: WorkspaceStore, clock: () => Date = () => new Date(),
+  scheduleDays: DemoScheduleDays = 'weekdays') {
   return {
     schedule(workDate: string, shift: DemoShift, scheduledStart: Date) {
       const start = scheduledStart.valueOf();
       return store.transaction(async tx => {
-        const window = demoShiftWindow(workDate, shift);
+        const window = demoShiftWindow(workDate, shift, scheduleDays);
         if (!window) return null;
         const key = runKey(workDate, shift);
         const existing = await tx.get<Run>(demoRefresherKind, key);
@@ -121,7 +122,7 @@ export function createDemoRefresher(store: WorkspaceStore, clock: () => Date = (
 
     advance(workDate: string, shift: DemoShift) {
       return store.transaction(async tx => {
-        const window = demoShiftWindow(workDate, shift);
+        const window = demoShiftWindow(workDate, shift, scheduleDays);
         if (!window) return null;
         const key = runKey(workDate, shift);
         const run = await tx.get<Run>(demoRefresherKind, key);
