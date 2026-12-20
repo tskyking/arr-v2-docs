@@ -16,7 +16,7 @@ const minute = 60_000;
 const wallClock = new Intl.DateTimeFormat('en-GB', { timeZone: productionConfig.timezone,
   hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 const bounds = (shift: DemoBreakShift) => {
-  // Use an ordinary Friday: weekdays (including Friday's overnight Swing) never span a Sunday DST transition.
+  // Validate reusable break offsets against the nominal schedule, not a longer fall-back Swing.
   const start = new Date(pacificShiftStart('2026-01-02', shift)), end = new Date(pacificShiftEnd('2026-01-02', shift));
   return { start: wallClock.format(start), end: wallClock.format(end), minutes: (end.getTime() - start.getTime()) / minute };
 };

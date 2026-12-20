@@ -36,6 +36,20 @@ it('chooses one reproducible duration per three-hour round from the four allowed
   expect([...new Set(sampled)].sort((a, b) => a - b)).toEqual([90, 120, 150, 180]);
 });
 
+it('collects the prior Saturday Swing through the repeated fall hour and uses Sunday Pacific shift boundaries', () => {
+  expect(planning.demoShiftWindow('2026-10-31', 'swing', 'seven-day')).toMatchObject({
+    start: '2026-10-31T22:00:00.000Z', end: '2026-11-01T10:00:00.000Z',
+  });
+  for (const instant of ['2026-11-01T01:30:00-07:00', '2026-11-01T01:30:00-08:00']) {
+    expect(planning.demoShiftsAt(instant, 'seven-day')).toMatchObject([{ workDate: '2026-10-31', shift: 'swing' }]);
+  }
+  expect(planning.demoShiftsAt('2026-11-01T10:00:00.000Z', 'seven-day')).toEqual([]);
+  expect(planning.demoShiftWindow('2026-11-01', 'day', 'seven-day')).toMatchObject({
+    start: '2026-11-01T13:00:00.000Z', end: '2026-11-01T23:30:00.000Z',
+  });
+  expect(planning.demoShiftWindow('2026-02-30', 'day', 'seven-day')).toBeNull();
+});
+
 const monday = () => planning.demoShiftWindow('2026-03-09', 'day')!;
 const active = (start: string, window = monday()) => ({ id: 'shift-id', operator: 'person-1', revision: 7, status: 'in_progress',
   workDate: window.workDate, shift: window.shift,

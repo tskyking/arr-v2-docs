@@ -1,5 +1,6 @@
 import { productionDemoRunKind, type DemoBreakSchedule } from './production-demo-breaks.js';
 import { demoBreakRanges, demoShiftWindow, type DemoBreakRange } from './production-demo-planning.js';
+import { productionDemoWeekendWindow } from './production-demo-weekend-window.js';
 import type { ProductionDemoApproval } from './production-demo-adapter.js';
 import type { ProductionShift } from './production-shifts.js';
 import type { WorkspaceTx } from './store.js';
@@ -8,6 +9,7 @@ type BreakRun = {
   approval: ProductionDemoApproval;
   owned: Record<string, { id: string; openedAt: string }>;
   breakSchedule?: DemoBreakSchedule;
+  weekend?: Record<string, string>;
 };
 
 /** A read-only annotation, never a new event or a claim about actual rest taken. */
@@ -24,7 +26,9 @@ export async function simulatedStationBreaks(tx: WorkspaceTx, row: ProductionShi
       run.approval.shift !== row.shift || !run.approval.roster.some(v => v.operatorId === row.operator)) return [];
   const entry = run.owned[row.operator];
   const pinnedHandoff = run.approval.handoff?.records.some(v => v.id === row.id && v.operatorId === row.operator);
-  const window = demoShiftWindow(row.workDate, row.shift);
+  // Project historical ownership independently of current opening eligibility, retaining exact exception pins.
+  if (run.weekend && run.weekend[row.operator] !== row.id) return [];
+  const window = run.weekend ? productionDemoWeekendWindow(row.workDate, row.shift) : demoShiftWindow(row.workDate, row.shift, 'seven-day');
   if (!window || (entry && entry.id !== row.id) ||
       (run.approval.handoff ? !pinnedHandoff : !scheduledStart || first.automation.effectiveAt !== window.start)) return [];
 

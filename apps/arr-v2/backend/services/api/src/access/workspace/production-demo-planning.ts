@@ -4,16 +4,17 @@ import { dayOffset, pacificShiftEnd, pacificShiftStart, workToday } from './prod
 import { defaultDemoBreakSchedule, demoBreakKinds, type DemoBreakSchedule, type DemoBreakShift } from './production-demo-breaks.js';
 
 export type DemoShift = DemoBreakShift;
+export type DemoScheduleDays = 'weekdays' | 'seven-day';
 export type DemoTimeRange = Readonly<{ start: string; end: string }>;
 export type DemoShiftWindow = DemoTimeRange & Readonly<{ workDate: string; shift: DemoShift; breakSchedule?: DemoBreakSchedule }>;
 
 /** `workDate` is the Pacific date the shift starts, including overnight Swing. */
-export function demoShiftWindow(workDate: string, shift: DemoShift): DemoShiftWindow | null {
+export function demoShiftWindow(workDate: string, shift: DemoShift, scheduleDays: DemoScheduleDays = 'weekdays'): DemoShiftWindow | null {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(workDate)) return null;
   const date = new Date(`${workDate}T12:00:00Z`);
   if (!Number.isFinite(date.valueOf()) || date.toISOString().slice(0, 10) !== workDate) return null;
   const weekday = date.getUTCDay(); // Day of week of the calendar label, not an instant in Pacific time.
-  if (weekday === 0 || weekday === 6) return null;
+  if (scheduleDays !== 'seven-day' && (weekday === 0 || weekday === 6)) return null;
   return { workDate, shift, start: pacificShiftStart(workDate, shift), end: pacificShiftEnd(workDate, shift) };
 }
 
@@ -24,11 +25,12 @@ const instant = (value: string) => /T.*(?:Z|[+-]\d{2}:\d{2})$/.test(value) ? Dat
 const fictionalOperator = /^person-(?:[1-9]|[12]\d|30)$/;
 
 /** Open windows at an explicit instant; windows are half-open and Day/Swing may overlap. */
-export function demoShiftsAt(asOf: string): DemoShiftWindow[] {
+export function demoShiftsAt(asOf: string, scheduleDays: DemoScheduleDays = 'weekdays'): DemoShiftWindow[] {
   const at = instant(asOf);
   if (!Number.isFinite(at)) return [];
   const date = workToday(new Date(at));
-  return [demoShiftWindow(dayOffset(date, -1), 'swing'), demoShiftWindow(date, 'day'), demoShiftWindow(date, 'swing')]
+  return [demoShiftWindow(dayOffset(date, -1), 'swing', scheduleDays), demoShiftWindow(date, 'day', scheduleDays),
+    demoShiftWindow(date, 'swing', scheduleDays)]
     .filter((window): window is DemoShiftWindow => window !== null && at >= Date.parse(window.start) && at < Date.parse(window.end));
 }
 const digest = (...parts: string[]) => createHash('sha256').update(JSON.stringify(parts)).digest();

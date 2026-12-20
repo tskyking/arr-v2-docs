@@ -3,6 +3,7 @@ import { PGlite } from '@electric-sql/pglite';
 import { Pool, type PoolClient } from 'pg';
 import { expect, it, vi } from 'vitest';
 import { productionDemoRunKind } from '../workspace/production-demo-adapter.js';
+import { simulatedStationBreaks } from '../workspace/production-demo-break-timeline.js';
 import { WorkspaceStore } from '../workspace/store.js';
 import { productionConfig } from '../workspace/production-model.js';
 import { productionFormSnapshot, reviseProductionShift, type ProductionShift } from '../workspace/production-shifts.js';
@@ -162,6 +163,188 @@ it('services only forward eligible shifts, including rotation, refresher, and Fr
   expect(await schedule.tick()).toEqual([]);
   expect(await ledger()).toHaveLength(1);
 }));
+
+it('runs only the approved crews on Saturday and Sunday and closes Sunday Swing at 02:00 Monday', async () => fixture(async store => {
+  const calendar = { scheduleDays: 'seven-day' } as const;
+  const swingCrew = { ...crew, roster: ten.slice(1, 2) };
+  const approved = { ...config, ...calendar, swing: swingCrew, activatedAt: '2026-12-19T13:00:00.000Z' };
+  expect(() => scheduler.readProductionDemoConfig(env({ ...approved, scheduleDays: 'daily' }))).toThrow();
+  expect(() => scheduler.readProductionDemoConfig(env({ ...approved, scheduleDays: null }))).toThrow();
+  expect(scheduler.readProductionDemoConfig(env({ ...config, scheduleDays: 'weekdays' }))).toBeDefined();
+  const parsed = scheduler.readProductionDemoConfig(env(approved))!;
+  let time = '2026-12-19T12:59:59.999Z';
+  const clock = () => new Date(time);
+  const preview = scheduler.createProductionDemoSchedule(store, parsed, clock);
+  const makeApply = () => scheduler.createProductionDemoSchedule(store, { ...parsed, mode: 'apply' }, clock);
+  const apply = makeApply();
+  const snapshot = () => store.readOnlyTransaction(async tx => ({
+    ledgers: await tx.list(productionDemoRunKind), rows: await tx.list<ProductionShift>('production-shift'),
+  }));
+  expect(await apply.tick()).toEqual([]);
+  time = '2026-12-19T13:00:00.000Z';
+  const weekdays = scheduler.readProductionDemoConfig(env(config))!;
+  expect(await scheduler.createProductionDemoSchedule(store, weekdays, clock).tick()).toEqual([]);
+  expect(await preview.tick()).toMatchObject([{ workDate: '2026-12-19', shift: 'day', result: { opened: 1 } }]);
+  expect(await snapshot()).toEqual({ ledgers: [], rows: [] });
+
+  for (const [date, next] of [['2026-12-19', '2026-12-20'], ['2026-12-20', '2026-12-21']]) {
+    time = `${date}T13:00:00.000Z`;
+    expect(await apply.tick()).toMatchObject([{ workDate: date, shift: 'day', result: { opened: 1 } }]);
+    time = `${date}T23:00:00.000Z`;
+    expect(await apply.tick()).toMatchObject([
+      { workDate: date, shift: 'day', result: { opened: 0 } },
+      { workDate: date, shift: 'swing', result: { opened: 1 } },
+    ]);
+    time = `${date}T23:30:00.000Z`;
+    expect((await apply.tick())[0]).toMatchObject({ workDate: date, shift: 'day', result: { closed: 1 } });
+    time = `${next}T09:59:59.999Z`;
+    expect(await apply.tick()).toMatchObject([{ workDate: date, shift: 'swing', result: { closed: 0 } }]);
+    time = `${next}T10:00:00.000Z`;
+    const before = await snapshot();
+    expect(await preview.tick()).toMatchObject([{ workDate: date, shift: 'swing', result: { closed: 1 } }]);
+    expect(await snapshot()).toEqual(before);
+    expect(await makeApply().tick()).toMatchObject([{ workDate: date, shift: 'swing', result: { closed: 1 } }]);
+    expect(await apply.tick()).toMatchObject([{ workDate: date, shift: 'swing', result: { closed: 0 } }]);
+    const row = (await snapshot()).rows.find(row => row.workDate === date && row.shift === 'swing')!;
+    expect(row).toMatchObject({ operator: 'person-2', status: 'closed' });
+    expect(row.segments.at(-1)?.end).toBe(time);
+    expect(await store.readOnlyTransaction(tx => simulatedStationBreaks(tx, row, Date.parse(time)))).not.toEqual([]);
+    time = `${next}T10:15:00.001Z`;
+    expect(await apply.tick()).toEqual([]);
+  }
+  const state = await snapshot();
+  expect(state.ledgers).toHaveLength(4);
+  expect(state.rows.map(row => [row.workDate, row.shift, row.operator, row.status]).sort()).toEqual([
+    ['2026-12-19', 'day', 'person-1', 'closed'], ['2026-12-19', 'swing', 'person-2', 'closed'],
+    ['2026-12-20', 'day', 'person-1', 'closed'], ['2026-12-20', 'swing', 'person-2', 'closed'],
+  ]);
+}));
+
+it('does not backfill a pre-activation Saturday or a missed Sunday opening in seven-day mode', async () => fixture(async store => {
+  const approved = { ...config, scheduleDays: 'seven-day', swing: undefined, activatedAt: '2026-12-19T13:01:00.000Z' };
+  const parsed = scheduler.readProductionDemoConfig({ ...env(approved), ARR_PRODUCTION_DEMO_MODE: 'apply' })!;
+  let time = '2026-12-19T13:02:00.000Z'; // Inside ordinary grace, but the scheduled start predates approval.
+  const schedule = scheduler.createProductionDemoSchedule(store, parsed, () => new Date(time));
+  expect(await schedule.tick()).toEqual([]);
+  time = '2026-12-20T13:05:00.001Z';
+  expect(await schedule.tick()).toMatchObject([{ workDate: '2026-12-20', shift: 'day', result: { status: 'missed_open', opened: 0 } }]);
+  time = '2026-12-20T23:00:00.000Z';
+  expect(await schedule.tick()).toMatchObject([{ workDate: '2026-12-20', shift: 'day', result: { status: 'missed_open', opened: 0 } }]);
+  time = '2026-12-21T10:00:00.000Z';
+  expect(await schedule.tick()).toEqual([]);
+  await store.readOnlyTransaction(async tx => {
+    expect(await tx.list(productionDemoRunKind)).toEqual([]);
+    expect(await tx.list('production-shift')).toEqual([]);
+  });
+}));
+
+const weekendApproval = {
+  database: config.database, scope: 'approved_fictional_arr_weekend_2026_12_19_20', managerId: config.managerId,
+  deadline: '2026-12-21T10:15:00.000Z',
+  targets: ['2026-12-19', '2026-12-20'].flatMap(workDate => (['day', 'swing'] as const).map((shift, i) => ({
+    workDate, shift, ...crew, roster: ten.slice(i, i + 1),
+  }))),
+};
+const weekendEnv = (approval: unknown = weekendApproval, mode = 'preview') => ({
+  ...env({ ...config, scheduleDays: 'seven-day', swing: { ...crew, roster: ten.slice(1, 2) } }), ARR_PRODUCTION_DEMO_MODE: 'apply',
+  ARR_PRODUCTION_DEMO_WEEKEND_MODE: mode, ARR_PRODUCTION_DEMO_WEEKEND_APPROVAL: JSON.stringify(approval),
+});
+
+it('parses independent weekend preview with forward apply and rejects malformed pins independently', () => {
+  expect(scheduler.readProductionDemoConfig(weekendEnv())?.mode).toBe('apply');
+  expect(scheduler.readProductionDemoWeekendConfig(weekendEnv())).toMatchObject({ mode: 'preview', approval: { deadline: weekendApproval.deadline } });
+  expect(scheduler.readProductionDemoWeekendConfig({ ...weekendEnv(), ARR_PRODUCTION_DEMO_MODE: 'off' })).toBeDefined();
+  expect(scheduler.readProductionDemoWeekendConfig({ ...weekendEnv(), ARR_PRODUCTION_DEMO_WEEKEND_MODE: 'off' })).toBeUndefined();
+  for (const approval of [
+    { ...weekendApproval, database: { ...config.database, name: 'other' } },
+    { ...weekendApproval, managerId: undefined },
+    { ...weekendApproval, deadline: '2026-12-21T10:15:00.001Z' },
+    { ...weekendApproval, targets: weekendApproval.targets.slice(1) },
+    { ...weekendApproval, targets: [{ ...weekendApproval.targets[0], workDate: '2026-12-21' }, ...weekendApproval.targets.slice(1)] },
+    { ...weekendApproval, targets: [{ ...weekendApproval.targets[0], products: [{ ...crew.products[0], rates: {} }] }, ...weekendApproval.targets.slice(1)] },
+  ]) {
+    expect(() => scheduler.readProductionDemoWeekendConfig(weekendEnv(approval))).toThrow('Invalid production demo scheduler configuration');
+    expect(scheduler.readProductionDemoConfig(weekendEnv(approval))?.mode).toBe('apply');
+  }
+});
+
+it('runs independent weekend preview read-only, then applies and retries without affecting Monday', async () => fixture(async store => {
+  let time = '2026-12-20T18:24:00.000Z';
+  const clock = () => new Date(time);
+  const forwardConfig = scheduler.readProductionDemoConfig(weekendEnv())!;
+  const previewConfig = scheduler.readProductionDemoWeekendConfig(weekendEnv())!;
+  const applyConfig = scheduler.readProductionDemoWeekendConfig(weekendEnv(weekendApproval, 'apply'))!;
+  const preview = scheduler.createProductionDemoWeekendSchedule(store, previewConfig, clock);
+  const apply = scheduler.createProductionDemoWeekendSchedule(store, applyConfig, clock);
+  const forward = scheduler.createProductionDemoSchedule(store, forwardConfig, clock, applyConfig);
+  const rows = () => store.readOnlyTransaction(async tx => (await tx.entries('production-shift')) as { data: ProductionShift }[]);
+  expect(await preview.tick()).toMatchObject({ status: 'ok', opened: 3, closed: 2 });
+  expect(await rows()).toEqual([]);
+  expect(await apply.tick()).toMatchObject({ status: 'ok', opened: 3, closed: 2 });
+  const initial = await rows();
+  expect(await apply.tick()).toMatchObject({ status: 'ok', opened: 0, closed: 0 });
+  expect(await rows()).toEqual(initial);
+  time = '2026-12-20T23:00:00.000Z';
+  expect(await forward.tick()).toMatchObject([
+    { result: { status: 'approval_changed', opened: 0 } }, { result: { status: 'weekend_reserved', opened: 0 } },
+  ]);
+  expect(await apply.tick()).toMatchObject({ status: 'ok', opened: 1 });
+  time = '2026-12-20T23:30:00.000Z';
+  expect(await apply.tick()).toMatchObject({ status: 'ok', closed: 1 });
+  time = '2026-12-21T10:00:00.000Z';
+  expect(await apply.tick()).toMatchObject({ status: 'ok', closed: 1 });
+  time = '2026-12-21T13:00:00.000Z';
+  expect(await apply.tick()).toMatchObject({ status: 'outside_approval' });
+  expect(await forward.tick()).toMatchObject([{ workDate: '2026-12-21', shift: 'day', result: { status: 'ok', opened: 1 } }]);
+  expect((await rows()).map(({ data }) => [data.workDate, data.shift, data.status]).sort()).toEqual([
+    ['2026-12-19', 'day', 'closed'], ['2026-12-19', 'swing', 'closed'],
+    ['2026-12-20', 'day', 'closed'], ['2026-12-20', 'swing', 'closed'], ['2026-12-21', 'day', 'in_progress'],
+  ]);
+}));
+
+it('only reserves new forward openings during weekend apply and does not strand a forward-owned shift', async () => fixture(async store => {
+  let time = '2026-12-20T13:00:00.000Z';
+  const clock = () => new Date(time);
+  const parsed = scheduler.readProductionDemoConfig(weekendEnv())!;
+  const previewConfig = scheduler.readProductionDemoWeekendConfig(weekendEnv())!;
+  const applyConfig = scheduler.readProductionDemoWeekendConfig(weekendEnv(weekendApproval, 'apply'))!;
+  expect(await scheduler.createProductionDemoSchedule(store, parsed, clock, applyConfig).tick()).toMatchObject([{ result: { opened: 1 } }]);
+  time = '2026-12-20T18:24:00.000Z';
+  expect(await scheduler.createProductionDemoWeekendSchedule(store, previewConfig, clock).tick()).toMatchObject({ status: 'manual_conflict' });
+  time = '2026-12-20T23:00:00.000Z';
+  expect((await scheduler.createProductionDemoSchedule(store, parsed, clock, previewConfig).tick()).at(-1))
+    .toMatchObject({ shift: 'swing', result: { opened: 1 } });
+  time = '2026-12-20T23:30:00.000Z';
+  expect((await scheduler.createProductionDemoSchedule(store, parsed, clock, applyConfig).tick())[0])
+    .toMatchObject({ shift: 'day', result: { closed: 1 } });
+}));
+
+it('keeps the real hosted forward loop running if the independent weekend connection fails', async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date('2026-12-20T18:24:00.000Z'));
+  const query = vi.spyOn(Pool.prototype, 'query').mockImplementation(async function (this: Pool) {
+    if (this.options.application_name === 'arr-production-demo-weekend') throw Object.assign(new Error('private fixture failure'), { code: 'ECONNREFUSED' });
+    return { rows: [] };
+  });
+  const close = vi.spyOn(Pool.prototype, 'end');
+  const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const handle = scheduler.startHostedProductionDemoScheduler({ ...weekendEnv(),
+    ARR_PRODUCTION_DEMO_APPROVAL: JSON.stringify({ ...config, activatedAt: '2026-12-21T13:00:00.000Z' }),
+  });
+  try {
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(info.mock.calls).toEqual([['[production-demo] database_verified']]);
+    expect(warn.mock.calls).toEqual(Array(2).fill(['[production-demo-weekend] tick_failed database_network']));
+    expect(query.mock.calls).toHaveLength(3);
+  } finally {
+    await handle?.stop();
+    const closedPools = close.mock.calls.length;
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    expect(closedPools).toBe(2);
+  }
+});
 
 it('never opens a PostgreSQL connection while off and fails closed on an unreachable binding', async () => {
   vi.useFakeTimers();

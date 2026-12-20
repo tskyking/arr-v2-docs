@@ -79,6 +79,22 @@ it('rejects rates that can overflow before creating any shift or ledger', async 
   expect(await readLedger()).toBeUndefined();
 });
 
+it('rehearses an approved Saturday Swing through the Sunday DST cutoff in fixture documents only', async () => {
+  const workDate = '2026-03-07';
+  const weekend = { ...swing, workDate, activatedAt: at('22:59', workDate) };
+  now = at('23:00', workDate);
+  const run = createDemoShiftRunner(store, weekend, () => new Date(now), 'seven-day');
+  expect(await run.tick()).toMatchObject({ opened: 1 });
+  now = '2026-03-08T09:59:59.999Z';
+  expect(await run.tick()).toMatchObject({ closed: 0 });
+  now = '2026-03-08T10:00:00.000Z'; // 02:00 is skipped; ARR closes at 03:00 PDT.
+  expect(await run.tick()).toMatchObject({ closed: 1 });
+  const row = await saved(`${workDate}:swing:person-2`);
+  expect(row).toMatchObject({ workDate, shift: 'swing', status: 'closed' });
+  expect(row?.segments.at(-1)?.end).toBe(now);
+  expect(await store.readOnlyTransaction(tx => tx.list('production-shift'))).toEqual([]);
+});
+
 it('opens Swing during Day overlap and does not reopen the same fixture on retry', async () => {
   expect(await runner().tick()).toMatchObject({ opened: 1 });
   now = at('22:00');

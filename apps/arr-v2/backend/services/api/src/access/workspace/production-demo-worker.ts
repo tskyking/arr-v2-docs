@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
   demoProductionMilliseconds, demoRotationRounds, demoShiftWindow, planDemoCloseout, planDemoRotation,
-  simulateDemoGateCount, type DemoCrewAssignment, type DemoManualProtection, type DemoShift, type DemoShiftWindow,
+  simulateDemoGateCount, type DemoCrewAssignment, type DemoManualProtection, type DemoShift, type DemoShiftWindow, type DemoScheduleDays,
 } from './production-demo-planning.js';
 import {
   demoRefresherCohort, demoRefresherCompletion, demoRefresherDurationMs, demoRefresherFinishValid, demoRefresherStartEnd,
@@ -15,7 +15,7 @@ const automation = { actor: 'arr-demo-shift-automation', source: 'fictional_demo
 const minute = 60_000;
 const openGrace = 5 * minute;
 const closeGrace = 15 * minute;
-// Bound a full segment (under 12 hours) with room for crew and simulation multipliers.
+// Bound a full segment (up to 12 hours on fall-back Swing) with room for crew and simulation multipliers.
 const maxFixtureRate = Math.floor(Number.MAX_SAFE_INTEGER / (12 * 2));
 
 type RouteStop = Readonly<{ stage: string; station: string; baseUnitsPerHour: number }>;
@@ -117,12 +117,13 @@ function finishSegment(
 }
 
 /** Trusted local entry point; the caller supplies an explicit approval for one complete shift. */
-export function createDemoShiftRunner(store: WorkspaceStore, input: DemoShiftApproval, clock = () => new Date()) {
+export function createDemoShiftRunner(store: WorkspaceStore, input: DemoShiftApproval, clock = () => new Date(),
+  scheduleDays: DemoScheduleDays = 'weekdays') {
   const approval = structuredClone(input);
   const products = approvedProducts(approval);
   const { workDate, shift, activatedAt } = approval;
   const key = `${workDate}:${shift}`;
-  const window = demoShiftWindow(workDate, shift);
+  const window = demoShiftWindow(workDate, shift, scheduleDays);
   const activation = /T.*(?:Z|[+-]\d{2}:\d{2})$/.test(activatedAt) ? Date.parse(activatedAt) : NaN;
   const start = Date.parse(window?.start ?? '');
   const end = Date.parse(window?.end ?? '');
